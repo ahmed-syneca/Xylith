@@ -12,3 +12,7 @@ venv/
 .env
 .env.*
 !.env.example
+
+# Local finance PDF indexes and uploads
+backend/data/
+backend/.venv/

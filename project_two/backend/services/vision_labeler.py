@@ -1,7 +1,5 @@
-"""Use SmolVLM2 to estimate the main object and its dominant color."""
+"""Resolve ambiguous visual labels with SmolVLM2."""
 
-import json
-import re
 from threading import Lock
 
 from PIL import Image
@@ -17,7 +15,33 @@ OBJECT_LABELS = (
     "gloves", "socks", "watch", "sunglasses", "jewelry", "necklace",
     "ring", "earrings", "furniture", "chair", "table", "lamp", "phone",
     "laptop", "book", "toy", "bottle", "cup", "dish", "food", "plant",
-    "dog", "cat", "person", "car", "bicycle", "sports equipment", "other item",
+    "dog", "cat", "person", "car", "bicycle", "sports equipment", "other item","zebra","cat",    # Farm animals and pets
+    "horse", "donkey", "cow", "buffalo", "goat", "sheep", "pig",
+    "rabbit", "hamster", "guinea pig", "chicken", "duck", "goose", "turkey",
+
+    # Wild mammals
+    "zebra", "lion", "tiger", "leopard", "cheetah", "elephant",
+    "giraffe", "rhinoceros", "hippopotamus", "deer", "moose",
+    "camel", "bear", "panda", "wolf", "fox", "hyena",
+    "monkey", "gorilla", "chimpanzee", "orangutan", "kangaroo",
+    "koala", "sloth", "squirrel", "raccoon", "otter", "bat","mouse"
+
+    # Birds
+    "eagle", "hawk", "owl", "parrot", "pigeon", "crow", "peacock",
+    "flamingo", "penguin", "ostrich", "swan", "sparrow", "hummingbird",
+
+    # Reptiles and amphibians
+    "snake", "lizard", "gecko", "chameleon", "iguana",
+    "crocodile", "alligator", "turtle", "tortoise", "frog", "salamander",
+
+    # Aquatic animals
+    "fish", "shark", "stingray", "seahorse", "dolphin", "whale",
+    "seal", "walrus", "octopus", "squid", "jellyfish",
+    "starfish", "crab", "lobster", "shrimp",
+
+    # Insects and other small animals
+    "butterfly", "moth", "bee", "ant", "beetle", "ladybug",
+    "dragonfly", "grasshopper", "spider", "scorpion", "snail", "worm",
 )
 COLOR_LABELS = (
     "black", "white", "gray", "brown", "beige", "red", "orange", "yellow",
@@ -26,7 +50,7 @@ COLOR_LABELS = (
 
 
 class SmolVLM2Labeler:
-    """Lazy-loaded, local image labeler. Model files download on first use."""
+    """Lazy-loaded, local image describer. Model files download on first use."""
 
     def __init__(self):
         self._pipeline = None
@@ -68,78 +92,17 @@ class SmolVLM2Labeler:
                 return str(content)
         return str(generated)
 
-    @staticmethod
-    def _normalize_color(value: str) -> str:
-        value = re.sub(r"[^a-z -]", " ", value.casefold()).strip()
-        aliases = {
-            "tan": "brown", "camel": "brown", "chocolate": "brown",
-            "cream": "beige", "ivory": "beige", "navy": "blue",
-            "maroon": "red", "burgundy": "red", "olive": "green",
-            "grey": "gray", "multi-colored": "multicolored",
-        }
-        for alias, normalized in aliases.items():
-            if re.search(rf"(?<![a-z]){re.escape(alias)}(?![a-z])", value):
-                return normalized
-        for label in sorted(COLOR_LABELS, key=len, reverse=True):
-            if re.search(rf"(?<![a-z]){re.escape(label)}(?![a-z])", value):
-                return label
-        return "unknown"
-
-    @staticmethod
-    def _normalize_object(value: str) -> str:
-        value = re.sub(r"[^a-z0-9 -]", " ", value.casefold()).strip()
-        aliases = {
-            "shoes": "shoe", "sneakers": "sneaker", "trainers": "sneaker",
-            "boots": "boot", "sandals": "sandal", "heels": "high heel",
-            "handbags": "handbag", "backpacks": "backpack", "t shirts": "t-shirt",
-            "tee shirt": "t-shirt", "sweatshirt": "hoodie", "sweatshirts": "hoodie",
-            "trousers": "pants", "slacks": "pants",
-        }
-        for alias, normalized in aliases.items():
-            if value == alias or re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", value):
-                value = normalized
-                break
-        for label in sorted(OBJECT_LABELS, key=len, reverse=True):
-            if value == label or value == f"{label}s" or re.search(
-                rf"(?<![a-z0-9]){re.escape(label)}s?(?![a-z0-9])", value
-            ):
-                return label
-        return "other item"
-
-    def label(self, image: Image.Image) -> dict:
-        """Return normalized visual labels and a short caption for one image."""
-        prompt = (
-            "Analyze this catalog image. Identify the main purchasable product, "
-            "not the person or background. Estimate the dominant visible color "
-            "of that product. If worn by a model, describe the clothing item. "
-            f"Choose object from [{', '.join(OBJECT_LABELS)}] and color from "
-            f"[{', '.join(COLOR_LABELS)}] or unknown. Return only JSON with keys "
-            'object, color, description. Example: '
-            '{"object":"shoe","color":"brown","description":"brown leather shoe"}.'
-        )
+    def choose_label(
+        self, image: Image.Image, question: str, candidates: tuple[str, ...],
+    ) -> str | None:
+        prompt = f"{question} Reply with exactly one label from: {', '.join(candidates)}."
         messages = [{"role": "user", "content": [
             {"type": "image", "url": image},
             {"type": "text", "text": prompt},
         ]}]
         result = self._get_pipeline()(
-            text=messages, max_new_tokens=80, do_sample=False,
+            text=messages, max_new_tokens=16, do_sample=False,
+            return_full_text=False,
         )
-        raw = self._assistant_text(result).strip()
-        raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.IGNORECASE).strip()
-        match = re.search(r"\{.*?\}", raw, flags=re.DOTALL)
-        try:
-            parsed = json.loads(match.group(0)) if match else {}
-        except json.JSONDecodeError:
-            parsed = {}
-
-        object_name = self._normalize_object(str(parsed.get("object", "")))
-        color_name = self._normalize_color(str(parsed.get("color", "")))
-        description = str(parsed.get("description", "")).strip()
-        return {
-            "method": "smolvlm2_visual_analysis",
-            "model": MODEL_NAME,
-            "object": object_name,
-            "color": color_name,
-            "color_source": "smolvlm2_visual_estimate",
-            "description": description or f"{color_name} {object_name}",
-        }
+        label = self._assistant_text(result).strip().strip(" .!" + chr(34) + chr(39)).casefold()
+        return label if label in candidates else None

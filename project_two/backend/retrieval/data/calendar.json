@@ -1,0 +1,25 @@
+{
+  "_comment": "Editable lookup data for query parsing. Events map a word to dates per year (or a fixed month-day / rule) plus a window in days. Seasons default to the northern hemisphere; change per deployment.",
+  "seasons": {
+    "spring": [3, 4, 5], "summer": [6, 7, 8], "monsoon": [6, 7, 8, 9],
+    "fall": [9, 10, 11], "autumn": [9, 10, 11], "winter": [12, 1, 2]
+  },
+  "quarters": {"q1": [1, 2, 3], "q2": [4, 5, 6], "q3": [7, 8, 9], "q4": [10, 11, 12]},
+  "events": {
+    "diwali": {"before": 30, "after": 7, "dates": {
+      "2010": "2010-11-05", "2011": "2011-10-26", "2012": "2012-11-13", "2013": "2013-11-03",
+      "2014": "2014-10-23", "2015": "2015-11-11", "2016": "2016-10-30", "2017": "2017-10-19",
+      "2018": "2018-11-07", "2019": "2019-10-27", "2020": "2020-11-14", "2021": "2021-11-04",
+      "2022": "2022-10-24", "2023": "2023-11-12", "2024": "2024-10-31", "2025": "2025-10-20",
+      "2026": "2026-11-08"}},
+    "christmas": {"before": 30, "after": 3, "fixed": "12-25"},
+    "xmas": {"before": 30, "after": 3, "fixed": "12-25"},
+    "new year": {"before": 10, "after": 5, "fixed": "01-01"},
+    "valentine": {"before": 21, "after": 1, "fixed": "02-14"},
+    "valentines": {"before": 21, "after": 1, "fixed": "02-14"},
+    "halloween": {"before": 30, "after": 1, "fixed": "10-31"},
+    "independence day": {"before": 14, "after": 1, "fixed": "08-15"},
+    "black friday": {"before": 14, "after": 4, "rule": "black_friday"},
+    "easter": {"before": 21, "after": 1, "rule": "easter"}
+  }
+}

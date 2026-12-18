@@ -3,7 +3,7 @@ import React from 'react'
 function Home() {
   return (
     <div>
-      Hii this is Xylith
+      Hii this is Syneca
     </div>
   )
 }

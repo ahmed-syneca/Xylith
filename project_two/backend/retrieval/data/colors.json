@@ -1,0 +1,22 @@
+{
+  "_comment": "Colour names used to describe dominant colours and to read colour words in queries. Domain-neutral; extend freely. Values are sRGB anchors; several anchors per name are allowed.",
+  "names": {
+    "black": [[20, 20, 20]],
+    "white": [[245, 245, 245]],
+    "gray": [[128, 128, 128], [190, 190, 190], [70, 70, 70]],
+    "red": [[200, 30, 40], [140, 20, 30]],
+    "orange": [[240, 130, 30]],
+    "yellow": [[240, 210, 40], [200, 160, 40]],
+    "green": [[40, 150, 60], [100, 120, 40], [30, 90, 50]],
+    "teal": [[0, 128, 128]],
+    "blue": [[40, 80, 200], [25, 35, 90], [80, 150, 220]],
+    "purple": [[120, 50, 150], [170, 130, 200]],
+    "pink": [[240, 130, 170], [200, 40, 120]],
+    "brown": [[120, 70, 40], [160, 110, 70]],
+    "beige": [[220, 200, 160], [195, 175, 135]]
+  },
+  "synonyms": {"grey": "gray", "silver": "gray", "navy": "blue", "maroon": "red", "burgundy": "red",
+               "crimson": "red", "olive": "green", "khaki": "beige", "cream": "beige", "tan": "brown",
+               "violet": "purple", "lavender": "purple", "magenta": "pink", "golden": "yellow", "gold": "yellow",
+               "turquoise": "teal", "multicolor": "multicolored", "multicolour": "multicolored"}
+}

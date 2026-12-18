@@ -1,0 +1,15 @@
+/* Shared top navigation. Light Syneca theme on the image search page, a dark variant on the studio. */
+.top-nav{display:flex;align-items:center;gap:32px;height:56px;padding:0 32px;border-bottom:1px solid var(--nav-line);background:var(--nav-bg);
+  font-family:"Plus Jakarta Sans Variable","Plus Jakarta Sans",system-ui,sans-serif;
+  --nav-bg:#0b0c10;--nav-line:rgba(237,237,237,.08);--nav-text:#ededed;--nav-muted:#a1a1a6;--nav-hover:#1c1c1f}
+body[data-page=search] .top-nav{--nav-bg:#fafaf8;--nav-line:#e8e8e4;--nav-text:#0c0c0c;--nav-muted:#6b6b6b;--nav-hover:#f0f0ec}
+.top-nav .wordmark{display:inline-flex;align-items:center;flex:none;text-decoration:none;border-radius:6px}
+.top-nav .wordmark img{display:block;width:auto;height:28px}  /* 600×140 artwork, drawn at 120×28 */
+.top-nav nav{display:flex;gap:4px}
+.top-nav nav a{display:inline-flex;align-items:center;height:32px;padding:0 12px;border-radius:8px;font-size:14px;color:var(--nav-muted);text-decoration:none;
+  transition:color .15s cubic-bezier(.22,1,.36,1),background-color .15s cubic-bezier(.22,1,.36,1)}
+.top-nav nav a:hover{color:var(--nav-text);background:var(--nav-hover)}
+.top-nav nav a[aria-current=page]{color:var(--nav-text);font-weight:500;background:var(--nav-hover)}
+.top-nav a:focus-visible{outline:2px solid #c325eb;outline-offset:2px}
+body[data-page=search]{background:#fafaf8;color:#0c0c0c}
+@media(max-width:700px){.top-nav{gap:16px;padding:0 16px;overflow-x:auto}.top-nav nav a{padding:0 8px;white-space:nowrap}}

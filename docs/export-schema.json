@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xylith.dev/schemas/kb-export-1.0.0.json",
+  "title": "Xylith Knowledge Base Export",
+  "type": "object",
+  "required": ["schema", "schema_version", "workspace", "assets", "entities", "relationships", "exported_at"],
+  "properties": {
+    "schema": { "const": "xylith.kb.export" },
+    "schema_version": { "const": "1.0.0" },
+    "exported_at": { "type": "string", "format": "date-time" },
+    "workspace": {
+      "type": "object", "required": ["id", "name", "status"],
+      "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "status": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "workspace_id", "filename", "media_type", "metadata", "text", "status", "approved"],
+        "properties": {
+          "id": { "type": "string" }, "workspace_id": { "type": "string" },
+          "filename": { "type": "string" }, "media_type": { "type": "string" },
+          "metadata": { "type": "object" }, "text": { "type": "string" },
+          "status": { "type": "string" }, "approved": { "type": "boolean" },
+          "asset_path": { "type": "string" }, "created_at": { "type": "string", "format": "date-time" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "entities": { "type": "array", "items": { "type": "object" } },
+    "relationships": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["source", "target", "type"],
+        "properties": { "source": { "type": "string" }, "target": { "type": "string" }, "type": { "type": "string" } }
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -20,8 +20,8 @@ function App() {
   async function refresh() {
     try {
       const [healthResponse, docsResponse] = await Promise.all([
-        fetch('/api/health'),
-        fetch('/api/documents'),
+        fetch('/api/ledgerlens/health'),
+        fetch('/api/ledgerlens/documents'),
       ])
       if (healthResponse.ok) setHealth(await healthResponse.json())
       if (docsResponse.ok) setDocuments((await docsResponse.json()).documents)
@@ -40,7 +40,7 @@ function App() {
     const body = new FormData()
     body.append('file', file)
     try {
-      const response = await fetch('/api/documents', { method: 'POST', body })
+      const response = await fetch('/api/ledgerlens/documents', { method: 'POST', body })
       const payload = await response.json()
       if (!response.ok) throw new Error(payload.detail || 'PDF upload failed.')
       setDocuments((current) => [payload.document, ...current.filter((doc) => doc.id !== payload.document.id)])
@@ -66,7 +66,7 @@ function App() {
     setMessages((current) => [...current, { role: 'user', question: text }])
     setAsking(true)
     try {
-      const response = await fetch('/api/chat', {
+      const response = await fetch('/api/ledgerlens/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: text }),

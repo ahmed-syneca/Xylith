@@ -3,6 +3,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from retrieval.api import router as retrieval_router
 from routers import assets, images, quality, search, workspaces
 from services.ingestion import recover_interrupted_image_indexes
 
@@ -26,5 +27,6 @@ for feature_router in (
     search.router,
     quality.router,
     images.router,
+    retrieval_router,
 ):
     app.include_router(feature_router)

@@ -1,84 +1,117 @@
-# LedgerLens
+# Syneca
 
-LedgerLens is a local-first demo for asking questions about finance PDFs. React/Vite provides the interface; FastAPI extracts text and prepares evidence; Qdrant stores semantic vectors; and Neo4j stores an explicit finance knowledge graph. The context constructor combines passages found by vector similarity with passages connected through graph entities, then returns page citations.
+Local-first knowledge tools. One FastAPI backend and one React/Vite frontend serve three features:
 
-## What the ontology and context constructor do
-
-- `backend/app/services/ontology.py` defines shared concepts such as `Document`, `Page`, `Chunk`, `Organization`, `Account`, `Metric`, and `Policy`, plus their relationships.
-- On upload, the backend extracts selectable PDF text, splits it into page-aware passages, embeds each passage with `all-MiniLM-L6-v2`, and saves vectors in Qdrant. When Neo4j is running, it also records document → page → passage → mentioned-entity relationships.
-- On a question, the context constructor searches Qdrant for semantically similar passages, asks Neo4j for related passages by entity, merges and deduplicates the evidence, then includes the source filename and page in the response.
-- The default answer mode shows retrieved evidence without calling an external LLM. An optional OpenAI-compatible chat model can synthesize an answer from that evidence.
-
-This is a learning/demo ontology with simple finance-term and organization detection. It is not a production accounting ontology, financial advice system, or guaranteed entity resolver.
+| Feature | What it does | Frontend | API |
+|---|---|---|---|
+| **Knowledge studio** | Workspaces for batch analysis of images and PDFs: OCR, metadata, vision labels, human review, evaluation, export | `http://localhost:5173/` | `/api/workspaces/…`, `/api/images/…` |
+| **Image search** | Indexes large image archives without losing any data, then searches them by content, text in the image, numbers, colour and date (for example "diwali 2025 red sarees" or "S-235"). Uses no LLMs and no fixed labels. | `http://localhost:5173/#search` | `/api/retrieval/…` |
+| **LedgerLens** | Questions over finance PDFs, answered with page citations | `http://localhost:5173/ledgerlens.html` | `/api/ledgerlens/…` |
 
 ## Requirements
 
-- Node.js 18+ and npm
-- Python 3.10+
-- Docker Desktop (to run Neo4j locally)
-
-## Start the graph database
-
-From the repository root:
-
-```powershell
-docker compose up -d
-```
-
-Neo4j Browser is available at `http://localhost:7474`. Local demo login: `neo4j` / `ledgerlens-local`. Change this password before exposing the database beyond your own machine.
+- Python 3.12 and Node.js 18+.
+- Tesseract 5, used by image search to read text in images (Ubuntu: `sudo apt install tesseract-ocr`).
+- Optional:
+  - ExifTool, for richer metadata in the studio.
+  - Docker, to run Neo4j for the LedgerLens knowledge graph.
 
 ## Start the backend
 
-In a new PowerShell terminal:
-
-```powershell
+```bash
 cd backend
-py -3.13 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-Copy-Item .env.example .env
-python -m pip install -r requirements.txt
-python -m uvicorn main:app --reload
+python3 -m venv .venv            # skip if backend/.venv already exists
+# CPU-only machines: install matching CPU builds of torch first
+.venv/bin/python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env             # optional settings; the defaults work
+.venv/bin/python -m uvicorn main:app --reload
 ```
 
-If PowerShell blocks activation, use the virtual environment executable directly:
+On Windows use `.venv\Scripts\python.exe` in place of `.venv/bin/python`.
 
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m uvicorn main:app --reload
-```
-
-The API is at `http://127.0.0.1:8000`; API docs are at `http://127.0.0.1:8000/docs`. First startup downloads the MiniLM embedding model. The model and Qdrant index are kept under `backend/data/`.
+- The API runs at `http://127.0.0.1:8000`, with interactive docs at `/docs`.
+- The first start downloads the small models: SigLIP2 for image search, MiniLM, PaddleOCR, and SmolVLM2 for the studio.
+- Only one backend process can use `backend/data` at a time, because the embedded Kuzu and Qdrant stores lock their folders.
 
 ## Start the frontend
 
-In another terminal:
-
-```powershell
+```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-Open the Vite URL shown in the terminal (usually `http://localhost:5173`). The Vite development proxy forwards `/api` requests to FastAPI.
+- Open `http://localhost:5173`. The dev server forwards `/api` to the backend.
+- If the backend runs on another port, start the frontend with `API_URL=http://127.0.0.1:8010 npm run dev`.
 
-## Use it
+## End-to-end flows
 
-1. Upload a finance PDF in the app. It must contain selectable text; scanned image-only PDFs need OCR first.
-2. Ask a question. The answer includes passages, page numbers, and whether each result came from semantic search or the graph.
-3. For a synthesized answer, add your own compatible model credentials to `backend/.env` (`OPENAI_API_KEY`, and optionally `OPENAI_BASE_URL` and `CHAT_MODEL`) and restart the backend. Retrieved document text will then be sent to that configured provider. Do not use real confidential finance documents with an external provider unless your organization permits it.
+**Knowledge studio**
+1. Create a workspace.
+2. Upload images or PDFs. Each batch runs metadata extraction, OCR, embeddings and vision labels.
+3. Review and correct the results.
+4. Evaluate, then export.
 
-Without a running Neo4j container, vector search still works and the app indicates the graph is offline. The local app does not require an API key to index PDFs or show retrieved evidence.
+**Image search**
+1. Open **Image search** and click **+ Analyse a folder**.
+2. Browse to the folder, or paste its path, and click **Use this folder**. You'll see:
+   - how many images it holds, including sub-folders
+   - how many are new
+   - an estimated time
+3. Name the collection, choose how to read text inside images, and click **Analyse**.
+   - A progress card shows images done, speed, time left and any files that could not be read.
+   - The analysis runs on the server, so you can close the page.
+   - **Stop** keeps what is finished; running it again continues where it stopped.
+4. When it finishes, click **Open collection** and search. Try the example chips, or queries such as:
+   - an event and year with a product: `diwali 2012 kurtas`
+   - a colour with a product: `red sarees`
+   - a part or drawing number, with or without the dash: `S-235` or `S235`
+   - a product number: `40977`
+5. Open a result to see:
+   - every metadata field
+   - the text read from the image, with boxes drawn on the picture
+   - the original file's checksum, with a **Verify** button
+   - similar images
 
-## Main folders
+**New images later:** click **↻ Check for new images** on the collection card. Only new or changed files are analysed.
+**Which folders the screen can open:** by default `backend/data` and your home folder. Add drives or network shares with `RETRIEVAL_ALLOWED_ROOTS` in `backend/.env`.
+
+**Image search from the command line** (scripts and scheduled jobs; run inside `backend/`):
+```bash
+.venv/bin/python -m retrieval data/retrieval/products.sqlite index /path/to/images
+.venv/bin/python -m retrieval data/retrieval/products.sqlite learn
+```
+Collections made this way appear in the page automatically.
+Details are in [backend/retrieval/README.md](backend/retrieval/README.md).
+
+**Benchmarks** (from `backend/`):
+```bash
+.venv/bin/python ../benchmarks/prepare.py fashion data/kaggle/fashion-dataset/archive.zip data/bench/fashion
+.venv/bin/python ../benchmarks/run.py data/bench/fashion
+```
+Collections under `data/bench/*/index.sqlite` show up automatically in the Image search page.
+
+**LedgerLens**
+1. Upload a finance PDF with selectable text.
+2. Ask a question. The answer cites file and page.
+3. Optional: `docker compose up -d` starts Neo4j for the knowledge graph. Neo4j Browser is at `http://localhost:7474`, login `neo4j` / `ledgerlens-local`.
+4. Optional: set `OPENAI_API_KEY` in `backend/.env` for synthesised answers. Retrieved text is then sent to that provider.
+
+## Folders
 
 ```text
-frontend/src/app/                React interface
-backend/app/api/                 FastAPI routes
-backend/app/services/ontology.py Finance concepts and relationships
-backend/app/services/context_constructor.py PDF ingestion and evidence assembly
-backend/app/services/vector_store.py Qdrant + MiniLM semantic retrieval
-backend/app/services/graph_store.py Neo4j graph storage and retrieval
-docker-compose.yml               Local Neo4j service
+backend/main.py            one FastAPI app with all three features
+backend/routers/, services/, *.py   knowledge studio (workspaces, ingestion, OCR, Chroma, Kuzu)
+backend/retrieval/         image search: extract, embed, store, learn, query, API
+backend/app/               LedgerLens (finance PDFs; Qdrant + optional Neo4j)
+backend/data/              runtime data, not in Git: workspaces, indexes, thumbnails, Kaggle data, benchmark sets
+benchmarks/                benchmark set builder and evaluation runner
+docs/export-schema.json    studio export contract
+frontend/src/Root.jsx      top navigation (studio | image search | finance PDFs)
+frontend/src/App.jsx       knowledge studio UI
+frontend/src/search/       image search UI
+frontend/src/app/          LedgerLens UI (separate page: ledgerlens.html)
 ```
 
-Uploaded PDFs, extracted index metadata, and the local Qdrant database are runtime data in `backend/data/`; they are excluded from Git.
+`project_two/` is the earlier copy of the studio and image search. Its `backend/data` is now a link to `backend/data`.

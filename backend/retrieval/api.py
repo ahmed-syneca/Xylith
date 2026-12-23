@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -10,20 +11,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock, Thread
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from . import curation as C
+from . import docqa as D
+from . import documents as DOCS
 from . import entities as E
 from .examples import examples as make_examples
 from .extract import colour_table, sha256_file
 from .pipeline import CLUSTER_NAMES_VERSION, IMAGE_SUFFIXES, ingest_folder, learn, name_clusters
 from .query import Searcher, parse
 from .store import Store
+from .vlm import label_assets, labels_for, similar_by_labels
 
 router = APIRouter(prefix="/api/retrieval", tags=["retrieval"])
+MAX_ASK_BYTES = 25 * 1024 * 1024
 ROOT = Path(os.getenv("XYLITH_DATA_DIR", "./data")).resolve() / "retrieval"
 # Folders the server may browse and index: by default the data directory and the home folder of the user
 # running the server (a local, single-user setup). On a shared server set RETRIEVAL_ALLOWED_ROOTS to the
@@ -66,11 +71,18 @@ class IndexRequest(BaseModel):
     folder: str | None = None
     ocr_mode: str = Field("always", pattern="^(auto|always|never)$")
     learn_after: bool = True
+    # Name each image's object and colour with the vision model (Mirage by default: about 2 s an image on a CPU).
+    # Already-labelled images are skipped, so a stopped run continues next time. Off with RETRIEVAL_VLM=0.
+    vlm_labels: bool = Field(default_factory=lambda: os.getenv("RETRIEVAL_VLM", "1") != "0")
+    # "images": object and colour naming (Image search). "documents": the Documents tab reads each image's
+    # text and picks out the fields (Aadhaar ...), with no object or colour naming and no grouping.
+    mode: str = Field("images", pattern="^(images|documents)$")
 
 
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=500)
     limit: int = Field(20, ge=1, le=200)
+    offset: int = Field(0, ge=0, le=1_000_000)  # 'Show more': the next page of the same search
     entities: list[int] = Field(default_factory=list, max_length=100)  # sidebar filters
 
 
@@ -177,7 +189,7 @@ def scan(path: str, collection: str | None = None, budget_s: float = 6.0):
 # ----------------------------------------------------------------- analysis jobs
 @router.post("/collections/{name}/index")
 def index(name: str, body: IndexRequest):
-    if _jobs.get(name, {}).get("status") in ("queued", "scanning", "analysing", "learning"):
+    if _jobs.get(name, {}).get("status") in ("queued", "scanning", "analysing", "labelling", "reading", "learning"):
         raise HTTPException(409, "This collection is already being analysed.")
     if body.folder:
         targets = [_folder(body.folder)]
@@ -188,7 +200,8 @@ def index(name: str, body: IndexRequest):
         if not targets:
             raise HTTPException(400, "This collection has no remembered folder yet: choose a folder to analyse.")
     job = {"collection": name, "status": "queued", "folders": [str(t) for t in targets], "folder": str(targets[0]),
-           "ocr_mode": body.ocr_mode, "queued_at": _now(), "progress": None}
+           "ocr_mode": body.ocr_mode, "mode": body.mode, "queued_at": _now(), "progress": None}
+    documents_only = body.mode == "documents"
     _jobs[name] = job
 
     def run():
@@ -210,7 +223,8 @@ def index(name: str, body: IndexRequest):
                             "skipped_unchanged": base["skipped_unchanged"] + p["skipped_unchanged"],
                             "total": base["total"] + p["total"]})
 
-                    stats = ingest_folder(store, folder, ocr_mode=body.ocr_mode, progress=on_progress,
+                    stats = ingest_folder(store, folder, ocr_mode="never" if documents_only else body.ocr_mode,
+                                          progress=on_progress,
                                           should_stop=lambda: bool(job.get("cancel")))
                     failed += stats["failed"]
                     for k in ("total", "skipped_unchanged", "indexed", "ocr_run"):
@@ -222,8 +236,27 @@ def index(name: str, body: IndexRequest):
                                             "failed": len(stats["failed"]), "complete": not stats.get("stopped")}
                     store.set_setting("sources", sources)
                 job.update(stats=total, failed=failed[:500])
+                if documents_only:
+                    if store.count() and not job.get("cancel"):
+                        job.update(status="reading", progress=None)
+                        read = DOCS.read_documents(store, progress=lambda p: job.update(progress=p),
+                                                   should_stop=lambda: bool(job.get("cancel")))
+                        job["documents"] = {k: v for k, v in read.items() if k != "failed"} | {
+                            "failed_count": len(read["failed"])}
+                        failed += read["failed"]
+                        job.update(failed=failed[:500])
+                    job.update(status="cancelled" if job.get("cancel") else "completed")
+                    return
+                if body.vlm_labels and store.count() and not job.get("cancel"):
+                    job.update(status="labelling", progress=None)
+                    vlm = label_assets(store, progress=lambda p: job.update(progress=p),
+                                       should_stop=lambda: bool(job.get("cancel")))
+                    job["vlm"] = {k: v for k, v in vlm.items() if k != "failed"} | {"failed_count": len(vlm["failed"])}
+                    failed += vlm["failed"]
+                    job.update(failed=failed[:500])
                 never_learned = store.setting("learn_summary") is None
-                if body.learn_after and store.count() and (total["indexed"] or never_learned):
+                labelled = (job.get("vlm") or {}).get("labelled", 0)  # new labels can name the groups
+                if body.learn_after and store.count() and (total["indexed"] or labelled or never_learned):
                     job.update(status="learning")
                     job["learn"] = learn(store)
                 job.update(status="cancelled" if job.get("cancel") else "completed")
@@ -237,10 +270,52 @@ def index(name: str, body: IndexRequest):
     return _job(name)
 
 
+UPLOADS = ROOT.parent / "uploads"  # inside the data folder, so the server may analyse it
+MAX_UPLOAD_FILES = 200
+
+
+@router.post("/collections/{name}/upload")
+def upload(name: str, files: list[UploadFile] = File(...)):
+    """Save uploaded document images into the collection's upload folder (data/uploads/<name>), to be analysed
+    with POST /collections/{name}/index {"folder": <folder>}. A file already there with the same content is skipped;
+    a different file with the same name is saved under a new name."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        raise HTTPException(400, "Collection names use letters, digits, '-' and '_' only.")
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(400, f"Upload at most {MAX_UPLOAD_FILES} files at a time")
+    folder = UPLOADS / name
+    folder.mkdir(parents=True, exist_ok=True)
+    saved, skipped, rejected = [], [], []
+    for f in files:
+        data = f.file.read(MAX_ASK_BYTES + 1)
+        base = re.sub(r"[^\w.\- ()]+", "_", Path(f.filename or "document").name).strip(" .")[:120] or "document"
+        stem, suffix = Path(base).stem, Path(base).suffix.lower()
+        if len(data) > MAX_ASK_BYTES:
+            rejected.append({"file": f.filename, "reason": "larger than 25 MB"}); continue
+        if suffix not in IMAGE_SUFFIXES:
+            rejected.append({"file": f.filename, "reason": f"not a supported image ({', '.join(sorted(IMAGE_SUFFIXES))})"}); continue
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                im.verify()
+        except Exception:
+            rejected.append({"file": f.filename, "reason": "not an image this server can read"}); continue
+        target, n = folder / f"{stem}{suffix}", 1
+        while target.exists():
+            if target.read_bytes() == data:
+                break
+            n += 1
+            target = folder / f"{stem}-{n}{suffix}"
+        if target.exists():
+            skipped.append(target.name); continue
+        target.write_bytes(data)
+        saved.append(target.name)
+    return {"folder": str(folder), "saved": saved, "skipped": skipped, "rejected": rejected}
+
+
 @router.post("/collections/{name}/index/cancel")
 def cancel(name: str):
     job = _jobs.get(name)
-    if not job or job["status"] not in ("queued", "scanning", "analysing"):
+    if not job or job["status"] not in ("queued", "scanning", "analysing", "labelling", "reading"):
         raise HTTPException(409, "Nothing to cancel for this collection.")
     job["cancel"] = True
     return _job(name)
@@ -261,7 +336,7 @@ def search(name: str, body: SearchRequest):
     store = _store(name)
     E.ensure(store)
     allowed = E.restrict(store, body.entities)
-    out = Searcher(store).search(body.query, body.limit, restrict=allowed)
+    out = Searcher(store).search(body.query, body.limit, restrict=allowed, offset=body.offset)
     for r in out["results"]:
         r["file_url"] = f"/api/retrieval/collections/{name}/assets/{r['id']}/file"
     out.pop("candidate_ids")
@@ -509,6 +584,46 @@ def parse_only(q: str):
     return parse(q)
 
 
+@router.post("/ask")
+def ask_document(question: str = Form(""), files: list[UploadFile] = File(default=[]),
+                 collection: str = Form(""), asset_id: int = Form(0), show_full_numbers: bool = Form(False),
+                 lines: str = Form("")):
+    """Answer a question about an ID card or document from the text Mirage reads on it.
+    Uploaded images are read in memory and never saved; up to 4 images (front and back).
+    `lines` (the lines an earlier answer returned) answers a follow-up without reading again."""
+    if lines:
+        try:
+            read = json.loads(lines)
+            assert isinstance(read, list)
+        except (ValueError, AssertionError):
+            raise HTTPException(400, "lines must be the list an earlier answer returned")
+        return D.ask([], question.strip(), show_full_numbers, lines=read)
+    images = []
+    if collection and asset_id:
+        rec = _store(collection).record(asset_id)
+        if rec is None:
+            raise HTTPException(404, "Asset not found")
+        images.append(Image.open(rec["raw"]["file"]["path"]))
+    if len(files) > 4:
+        raise HTTPException(400, "Upload at most 4 images (for example the front and back of a card)")
+    for f in files:
+        data = f.file.read(MAX_ASK_BYTES + 1)
+        if len(data) > MAX_ASK_BYTES:
+            raise HTTPException(400, f"{f.filename} is larger than 25 MB")
+        try:
+            im = Image.open(io.BytesIO(data))
+            im.load()
+        except Exception:
+            raise HTTPException(400, f"{f.filename} is not an image this server can read (JPEG, PNG, WebP, TIFF, BMP)")
+        images.append(ImageOps.exif_transpose(im))  # phone photos: honour the rotation flag
+    if not images:
+        raise HTTPException(400, "Add an image of the card or document")
+    try:
+        return D.ask(images, question.strip(), show_full_numbers)
+    except RuntimeError as e:
+        raise HTTPException(503, str(e))
+
+
 @router.get("/collections/{name}/assets/{aid}")
 def asset(name: str, aid: int):
     store = _store(name)
@@ -520,12 +635,64 @@ def asset(name: str, aid: int):
                           "WHERE c.asset_id=?", (aid,)).fetchone()
     E.ensure(store)
     return {"id": aid, "record": rec, "learned_tags": [{"term": t, "conf": c, "source": s} for t, c, s in tags],
-            "cluster": {"id": cl[0], "terms": cl[1]} if cl else None, "entities": E.asset_entities(store, aid)}
+            "cluster": {"id": cl[0], "terms": cl[1]} if cl else None, "entities": E.asset_entities(store, aid),
+            "vlm_labels": labels_for(store, aid), "document": _document(store, aid)}
+
+
+def _document(store, aid):
+    try:
+        DOCS.index_assets(store, [aid]) if not store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='doc_info'").fetchone() or not store.db.execute(
+            "SELECT 1 FROM doc_info WHERE asset_id=? AND version=?", (aid, DOCS.VERSION)).fetchone() else None
+        return DOCS.for_asset(store, aid)
+    except Exception:  # the detail view still opens
+        return None
+
+
+class AskCollection(BaseModel):
+    question: str = ""
+    show_full_numbers: bool = False
+    limit: int = 20
+
+
+@router.post("/collections/{name}/ask")
+def ask_collection(name: str, body: AskCollection):
+    """A question across the collection's documents: "Priya Nair's address", "documents of Anjali Mehta"."""
+    return DOCS.ask_collection(_store(name), body.question.strip(), body.show_full_numbers, min(max(body.limit, 1), 100))
+
+
+@router.get("/collections/{name}/documents")
+def documents(name: str, q: str = "", limit: int = 50, offset: int = 0, show_full_numbers: bool = False):
+    """The collection's documents with everything read from each (name, address, people, dates ...);
+    q keeps those naming a person, of a type, or containing the words."""
+    return DOCS.list_documents(_store(name), q.strip()[:200], min(max(limit, 1), 200), max(offset, 0), show_full_numbers)
+
+
+class AskOne(BaseModel):
+    question: str = Field("", max_length=500)
+    show_full_numbers: bool = False
+
+
+@router.post("/collections/{name}/assets/{aid}/ask")
+def ask_one(name: str, aid: int, body: AskOne):
+    """A question about one document, answered from its own text."""
+    store = _store(name)
+    if store.record(aid) is None:
+        raise HTTPException(404, "Asset not found")
+    return DOCS.ask_document(store, aid, body.question.strip(), body.show_full_numbers)
+
+
+@router.get("/collections/{name}/people")
+def people(name: str):
+    """Everyone named in the collection's documents, with their roles and how many documents name them."""
+    return [{"name": p["name"], "roles": p["roles"], "count": len(p["ids"]), "documents": sorted(set(p["documents"]))}
+            for p in DOCS.people_index(_store(name))]
 
 
 @router.get("/collections/{name}/assets/{aid}/similar")
 def similar(name: str, aid: int, limit: int = 20):
-    return Searcher(_store(name)).similar(aid, limit)
+    """More like this, from Mirage's labels only (same object, colour, detected things, relations)."""
+    return similar_by_labels(_store(name), aid, min(max(limit, 1), 100))
 
 
 @router.get("/collections/{name}/assets/{aid}/verify")

@@ -13,6 +13,8 @@ from fastapi.responses import FileResponse
 from PIL import Image
 from pydantic import BaseModel, Field
 
+from paths import data_root
+
 from .examples import examples as make_examples
 from .extract import colour_table, sha256_file
 from .pipeline import ingest_folder, learn
@@ -20,7 +22,7 @@ from .query import Searcher, parse
 from .store import Store
 
 router = APIRouter(prefix="/api/retrieval", tags=["retrieval"])
-ROOT = Path(os.getenv("XYLITH_DATA_DIR", "./data")).resolve() / "retrieval"
+ROOT = data_root() / "retrieval"
 # Folders the server may index. Defaults to the data directory; set RETRIEVAL_ALLOWED_ROOTS (os.pathsep-separated).
 ALLOWED = [Path(p).resolve() for p in os.getenv("RETRIEVAL_ALLOWED_ROOTS", str(ROOT.parent)).split(os.pathsep) if p]
 # Extra folders whose */index.sqlite are listed as collections (e.g. the benchmark sets).

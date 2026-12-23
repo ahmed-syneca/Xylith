@@ -1,17 +1,17 @@
 """Shared application paths, database stores, and workspace helpers."""
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
 
 from graph_db import GraphStore
+from paths import data_root
 from vector_db import VectorStore
 
 
-ROOT = Path(os.getenv("XYLITH_DATA_DIR", "./data")).resolve()
+ROOT = data_root()
 ROOT.mkdir(parents=True, exist_ok=True)
 MANIFEST = ROOT / "manifest.json"
 vector_store = VectorStore(ROOT / "vectors")

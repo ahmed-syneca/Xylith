@@ -8,6 +8,8 @@ const STAGE = {
   queued: 'Waiting for the current analysis to finish',
   scanning: 'Listing files and checking what is new',
   analysing: 'Analysing images',
+  labelling: 'Naming the object and colour in each image',
+  reading: 'Reading each document',
   learning: 'Learning words, groups and search weights for this collection',
   completed: 'Finished',
   cancelled: 'Stopped',
@@ -171,9 +173,13 @@ export function AnalysePanel({ api, collections, onStarted, onClose }) {
 export function JobCard({ job, onCancel, onOpen, onDismiss }) {
   const p = job.progress
   const active = ACTIVE.has(job.status)
-  const rate = p && p.elapsed > 0 ? p.done / p.elapsed : 0
+  // the pace since the first image was done, when the job reports it: loading the models makes the
+  // first image slow, and averaging it in made "about 1.1 h left" of a five-minute job
+  // reading documents: no estimate until that pace is known (the first images include model loading)
+  const warming = job.status === 'reading' && !(p?.steady?.elapsed > 0)
+  const rate = warming ? 0 : p?.steady?.elapsed > 0 ? p.steady.done / p.steady.elapsed : p && p.elapsed > 0 ? p.done / p.elapsed : 0
   const left = rate > 0 ? (p.todo - p.done) / rate : null
-  const pct = job.status === 'analysing' && p?.todo ? Math.round((100 * p.done) / p.todo) : null
+  const pct = ['analysing', 'labelling', 'reading'].includes(job.status) && p?.todo ? Math.round((100 * p.done) / p.todo) : null
   const s = job.stats
   return <div className={`rs-job ${job.status}`}>
     <div className="rs-job-top">
@@ -197,8 +203,9 @@ export function JobCard({ job, onCancel, onOpen, onDismiss }) {
       <span style={pct == null ? undefined : { transform: `scaleX(${pct / 100})` }} />
     </div>}
     {active && p && <div className="rec small">
-      {fmt(p.done)} / {fmt(p.todo)} new images
-      {rate > 0 && ` · ${rate.toFixed(1)} images/s · about ${duration(left)} left`}
+      {fmt(p.done)} / {fmt(p.todo)} {job.status === 'labelling' ? 'images labelled' : job.status === 'reading' ? 'documents read' : 'new images'}
+      {warming && ' · loading the reading models, then working out the time left…'}
+      {rate > 0 && ` · ${rate >= 1 ? `${rate.toFixed(1)} images/s` : `${(1 / rate).toFixed(1)} s an image`} · about ${duration(left)} left`}
       {p.skipped_unchanged > 0 && ` · ${fmt(p.skipped_unchanged)} unchanged skipped`}
       {p.failed_count > 0 && <b className="warn-text"> · {fmt(p.failed_count)} could not be read</b>}
     </div>}
@@ -206,6 +213,7 @@ export function JobCard({ job, onCancel, onOpen, onDismiss }) {
       {fmt(s.indexed)} image{s.indexed === 1 ? '' : 's'} analysed in {duration(s.elapsed) || '0 s'}
       {s.skipped_unchanged > 0 && ` · ${fmt(s.skipped_unchanged)} unchanged skipped`}
       {` · ${fmt(s.total)} images in the folder`}
+      {job.vlm && ` · ${fmt(job.vlm.labelled)} labelled by the vision model`}
       {job.learn && ` · learned ${fmt(job.learn.vocab)} terms and ${fmt(job.learn.clusters)} groups`}
     </div>}
     {job.status === 'cancelled' && <p className="rs-note">Everything analysed so far is kept and searchable. Run it again to continue from where it stopped.</p>}

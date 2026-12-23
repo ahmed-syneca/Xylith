@@ -7,6 +7,10 @@ from threading import Lock
 
 import numpy as np
 
+# Image search runs on Mirage alone (retrieval/vlm.py): this picture-similarity model is off unless
+# RETRIEVAL_SIGLIP=1. When off, no image vectors are made or read, and nothing below is loaded.
+ENABLED = os.getenv("RETRIEVAL_SIGLIP", "0") == "1"
+
 DEFAULT_MODEL = os.getenv("RETRIEVAL_MODEL", "ViT-B-32-SigLIP2-256")
 DEFAULT_PRETRAINED = os.getenv("RETRIEVAL_PRETRAINED", "webli")
 

@@ -152,9 +152,11 @@ class Store:
         return aid
 
     def set_tags(self, rows: list[tuple[int, str, float, str]]):
-        """Replace learned tags (source != 'manual') and refresh the tag column of the index."""
+        """Replace learned tags and refresh the tag column of the index. People's tags ('manual') and the
+        vision model's labels ('vlm' and 'vlm_more', see vlm.py) and the names read from documents ('doc',
+        see documents.py) are kept: learning does not produce them."""
         with self.lock, self.db:
-            self.db.execute("DELETE FROM tags WHERE source != 'manual'")
+            self.db.execute("DELETE FROM tags WHERE source NOT IN ('manual', 'vlm', 'vlm_more', 'doc')")
             self.db.executemany("INSERT OR REPLACE INTO tags VALUES(?,?,?,?)", rows)
             self.refresh_tag_text()
 
@@ -226,6 +228,12 @@ class Store:
         return self.db.execute("SELECT count(*) FROM assets").fetchone()[0]
 
     def matrix(self) -> tuple[np.ndarray, np.ndarray]:
+        """Image vectors (SigLIP2). Empty when that model is off (the default: Mirage only), even if
+        older runs stored vectors, so nothing ranks or groups by picture similarity."""
+        from .embed import ENABLED
+
+        if not ENABLED:
+            return np.zeros(0, np.int64), np.zeros((0, 1), np.float32)
         if self._mat is None:
             rows = self.db.execute("SELECT id, vec FROM assets WHERE vec IS NOT NULL ORDER BY id").fetchall()
             ids = np.array([r[0] for r in rows], dtype=np.int64)

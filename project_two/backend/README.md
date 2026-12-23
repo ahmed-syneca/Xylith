@@ -27,7 +27,7 @@ Data is kept under `backend/data/` by default; set `XYLITH_DATA_DIR` to change i
 - `routers/images.py` — single-image upload, visual search, and image-file serving.
 - `services/ingestion.py` — batch extraction and background visual-index workflows.
 - `image_search.py` — FashionCLIP embeddings and Qdrant vector indexing/search.
-- `services/vision_labeler.py` — SmolVLM2 model loading, image prompt, and object/color label parsing.
+- `services/vision_labeler.py` — LFM2.5-VL-450M model loading, image prompt, and object/color label parsing.
 - `exif_services.py` — EXIF and file metadata extraction via ExifTool.
 - `ocr_service.py` — OCR and text-layout extraction.
 - `graph_db.py` — Kuzu graph storage and relationship queries.
@@ -35,4 +35,4 @@ Data is kept under `backend/data/` by default; set `XYLITH_DATA_DIR` to change i
 
 Run `uvicorn main:app --reload` from this `backend/` folder, as before.
 
-SmolVLM2 is lazy-loaded the first time an image is ingested or reindexed. Its model files must be downloaded once; after that it can label images offline. FashionCLIP remains the image/text embedding model for similarity search. Existing images can be relabeled from the Playground with **Index existing images**.
+LFM2.5-VL-450M (`LiquidAI/LFM2.5-VL-450M`) is lazy-loaded the first time an image is ingested or reindexed. Its model files must be downloaded once; after that it can label images offline. FashionCLIP remains the image/text embedding model for similarity search. Existing images can be relabeled from the Playground with **Index existing images**.

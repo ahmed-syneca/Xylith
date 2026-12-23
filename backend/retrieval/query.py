@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from .embed import Embedder, get_embedder
+from .embed import ENABLED as SIGLIP_ENABLED, Embedder, get_embedder
 from .extract import colour_table
 from .store import Store
 from .text import MONTHS, easter, fold_ident, identifiers, month_range, norm_ident, raw_tokens, word_tokens
@@ -113,7 +113,8 @@ def _fts_quote(tokens: list[str]) -> list[str]:
 
 class Searcher:
     def __init__(self, store: Store, embedder: Embedder | None = None):
-        self.store, self.embedder = store, embedder or get_embedder()
+        # the picture-similarity model only when switched on (off by default: Mirage only)
+        self.store, self.embedder = store, embedder or (get_embedder() if SIGLIP_ENABLED else None)
 
     def _allowed(self, windows) -> set[int] | None:
         if not windows:
@@ -123,11 +124,14 @@ class Searcher:
         return {r[0] for r in self.store.db.execute(f"SELECT id FROM assets WHERE {clause}", args)}
 
     def search(self, q: str, limit: int = 20, explain: bool = True, use: set[str] | None = None,
-               use_ocr: bool = True, weights: dict | None = None, restrict: set[int] | None = None) -> dict[str, Any]:
-        """use: subset of {'keyword','ident','vector','tags','colour'} (all by default);
+               use_ocr: bool = True, weights: dict | None = None, restrict: set[int] | None = None,
+               offset: int = 0) -> dict[str, Any]:
+        """use: subset of {'keyword','ident','vector','tags','colour','vlm'} (all by default);
         use_ocr=False ignores text read from inside images (for ablations);
         restrict: only these asset ids may be returned (the filters chosen in the sidebar)."""
-        use = use or {"keyword", "ident", "vector", "tags", "colour"}
+        use = use or {"keyword", "ident", "vector", "tags", "colour", "vlm"}
+        if self.embedder is None:
+            use = use - {"vector"}
         t0 = time.perf_counter()
         db = self.store.db
         yr = db.execute("SELECT min(substr(date,1,4)), max(substr(date,1,4)) FROM assets").fetchone()
@@ -136,6 +140,8 @@ class Searcher:
                                                                  "tags": 0.5, "colour": 0.6}))
         weights.setdefault("keyword_any", 0.25 * weights.get("keyword", 1.0))
         weights.setdefault("ident_weak", 0.2)
+        weights.setdefault("vlm", 2.0)  # the vision model named this object/colour: strong evidence
+        weights.setdefault("date", 1.0)
         allowed = self._allowed(p["windows"])
         channels: dict[str, list[int]] = {}
         timings = {}
@@ -190,7 +196,11 @@ class Searcher:
             base = [r[0] for r in db.execute(f"SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY {bm} LIMIT 1000",
                                              (f"{cols}: (" + " AND ".join(quoted) + ")",))]
             # date/event words (e.g. 'diwali', 'summer') also match file names and text, never only the date
-            either = quoted + _fts_quote([t for t in word_tokens(" ".join(p["date_words"])) if t not in toks])
+            # the pieces of an identifier ('img' and '701' of 'img_701') are not words of their own:
+            # matching only 'img' pulls in thousands of unrelated files, so OR-matching skips them
+            pieces = {w for raw in p["raw_identifiers"] for w in word_tokens(raw) if w != norm_ident(raw)}
+            either = _fts_quote([t for t in toks if t not in pieces]) + \
+                _fts_quote([t for t in word_tokens(" ".join(p["date_words"])) if t not in toks])
             more = [r[0] for r in db.execute(f"SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY {bm} LIMIT 1000",
                                              (f"{cols}: (" + " OR ".join(either) + ")",))] \
                 if len(either) > 1 else []
@@ -226,9 +236,33 @@ class Searcher:
             skip = ("AND NOT (source != 'manual' AND term IN (SELECT key FROM entities WHERE type='concept' "
                     "AND id IN (SELECT id FROM hidden_ids)))") if hidden else ""  # a person hid the word
             rows = db.execute(f"SELECT asset_id, sum(conf) c FROM tags WHERE term IN ({','.join('?' * len(toks))}) "
-                              f"{skip} GROUP BY asset_id ORDER BY c DESC LIMIT 500", toks).fetchall()
+                              f"AND source NOT IN ('vlm', 'vlm_more', 'doc') {skip} GROUP BY asset_id ORDER BY c DESC LIMIT 500", toks).fetchall()
             channels["tags"] = [r[0] for r in rows]
         timings["tags"] = time.perf_counter() - t
+
+        # vision-model channel: images whose vision-model labels name the query's words
+        # (most query words matched first, e.g. 'red cap' ranks a red hat above a red shirt)
+        t = time.perf_counter()
+        if toks and "vlm" in use:
+            forms = {w: w for w in toks} | {w[:-1]: w for w in toks if len(w) > 3 and w.endswith("s")}
+            rows = db.execute(f"SELECT asset_id, term, conf FROM tags WHERE source = 'vlm' "
+                              f"AND term IN ({','.join('?' * len(forms))})", list(forms)).fetchall()
+            hits: dict[int, dict[str, float]] = {}
+            for aid, term, conf in rows:
+                word = forms[term]
+                hits.setdefault(aid, {})[word] = max(hits.get(aid, {}).get(word, 0.0), conf)
+            ranked = sorted(hits, key=lambda a: (-len(hits[a]), -sum(hits[a].values()), a))
+            channels["vlm"] = ranked[:500]
+        timings["vlm"] = time.perf_counter() - t
+
+        # date channel: a search that is only a date ('2026', '2026-12-14', 'diwali 2025', 'summer') lists
+        # every image dated inside it, newest first; with other words the date only filters them
+        date_only = bool(p["windows"]) and not p["content"] and all(
+            re.fullmatch(r"(19|20)\d\d(-\d\d){0,2}", t) for t in p["raw_identifiers"])
+        if date_only and allowed:
+            channels["date"] = [r[0] for r in db.execute(
+                "SELECT id FROM assets WHERE id IN (SELECT value FROM json_each(?)) ORDER BY date DESC, id",
+                (json.dumps(sorted(allowed)),))]
 
         # restrict to the date window; exact identifier hits are always kept
         relaxed = False
@@ -269,32 +303,49 @@ class Searcher:
                 why.setdefault(aid, {})[name] = rank
         ordered = sorted(fused, key=lambda a: -fused[a])
 
-        # group exact/near duplicates under the first hit (never dropped)
-        results, groups, seen_hash = [], {}, {}
-        head = ordered[: limit * 5]
+        # group exact/near duplicates under the first hit (never dropped). Pages: the first offset+limit
+        # groups are built and the page is cut from them, so a page never repeats or skips an image.
+        want = offset + limit
+        results, groups = [], {}
+        by_sha: dict[str, int] = {}
+        # hashes within 4 bits of each other agree exactly on at least one of 5 slices of the 64 bits
+        by_band: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        bands = [(0, 13), (13, 26), (26, 39), (39, 52), (52, 64)]
+        head = ordered[: want * 5 + 1]
         sums = self.store.summaries(head)
+        has_more = False
         for aid in head:
             sm = sums[aid]
-            key = sm["phash"]
-            dup_of = None
-            for h, owner in seen_hash.items():
-                if bin(int(h, 16) ^ int(key, 16)).count("1") <= 4 or sm["sha256"] == groups[owner]["sha256"]:
-                    dup_of = owner
-                    break
+            h = int(sm["phash"], 16)
+            dup_of = by_sha.get(sm["sha256"])
+            if dup_of is None:
+                for b, (lo, hi) in enumerate(bands):
+                    for other, owner in by_band.get((b, (h >> lo) & ((1 << (hi - lo)) - 1)), ()):
+                        if bin(h ^ other).count("1") <= 4:
+                            dup_of = owner
+                            break
+                    if dup_of is not None:
+                        break
             if dup_of is not None:
                 groups[dup_of]["duplicates"].append(aid)
                 continue
-            if len(results) >= limit:
+            if len(results) >= want:
+                has_more = True
                 continue
-            seen_hash[key] = aid
+            by_sha[sm["sha256"]] = aid
+            for b, (lo, hi) in enumerate(bands):
+                by_band.setdefault((b, (h >> lo) & ((1 << (hi - lo)) - 1)), []).append((h, aid))
             item = {"id": aid, "score": round(fused[aid], 5), "filename": sm["filename"],
                     "path": sm["relative_path"], "date": sm["date"], "sha256": sm["sha256"], "duplicates": []}
             if explain:
                 item["matched_by"] = why[aid]
             groups[aid] = item
             results.append(item)
+        has_more = has_more or len(ordered) > len(head)
         return {"query": q, "parsed": p, "relaxed_date_filter": relaxed, "weights": weights,
-                "results": results, "total_candidates": len(fused), "candidate_ids": ordered,
+                "results": results[offset:], "offset": offset, "has_more": has_more,
+                "date_total": len(channels["date"]) if "date" in channels else None,
+                "total_candidates": len(fused), "candidate_ids": ordered,
                 "timing_ms": {k: round(1000 * v, 2) for k, v in timings.items()} |
                              {"total": round(1000 * (time.perf_counter() - t0), 2)}}
 

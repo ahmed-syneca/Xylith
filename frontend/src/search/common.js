@@ -34,6 +34,8 @@ export const CHANNEL = {
   vector: { label: 'picture', tip: 'The image model judged the picture similar to the query' },
   tags: { label: 'learned tag', tip: 'Tag learned from visually similar images in this collection' },
   colour: { label: 'colour', tip: "Measured dominant colour matches the query's colour" },
+  date: { label: 'date', tip: 'Dated within the date you searched for' },
+  vlm: { label: 'seen by AI', tip: 'The vision model (Mirage) named this object or colour in the picture' },
 }
 
 // Entity types (backend/retrieval/entities.py): singular for one fact, a heading for the sidebar group.

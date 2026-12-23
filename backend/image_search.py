@@ -11,7 +11,7 @@ from services.vision_labeler import (
     COLOR_LABELS,
     MODEL_NAME as VISION_MODEL_NAME,
     OBJECT_LABELS,
-    SmolVLM2Labeler,
+    get_labeler,
 )
 
 
@@ -43,7 +43,7 @@ class ImageSearch:
         self._model_lock = Lock()
         self._label_embeddings = None
         self._label_lock = Lock()
-        self.labeler = SmolVLM2Labeler()
+        self.labeler = get_labeler()
 
         if not self.client.collection_exists(self.collection):
             self.client.create_collection(
@@ -58,7 +58,7 @@ class ImageSearch:
     def model_version(self) -> str:
         # Include the labeler so an index made with the previous classifier is
         # considered stale and its metadata gets regenerated.
-        return f"{self.model_name}+fashionclip-labels-v1+{VISION_MODEL_NAME}"
+        return f"{self.model_name}+fashionclip-labels-v2+{VISION_MODEL_NAME}"
 
     @property
     def model(self):
@@ -111,8 +111,18 @@ class ImageSearch:
         try:
             return self.labeler.choose_label(image, question, candidates)
         except Exception:
-            logger.warning("SmolVLM2 could not resolve a visual label", exc_info=True)
+            logger.warning("%s could not resolve a visual label", self.labeler.name, exc_info=True)
             return None
+
+    def _vlm_labels(self, image: Image.Image, shortlist: tuple[str, ...]) -> tuple[str | None, str | None, list]:
+        """Object (chosen from FashionCLIP's shortlist), colour and detected objects from the vision model."""
+        try:
+            found = self.labeler.look(image, shortlist)
+            return found["object"], found["color"], {"objects": found.get("detections", []),
+                                                      "relations": found.get("relations", [])}
+        except Exception:
+            logger.warning("%s could not label the image", self.labeler.name, exc_info=True)
+            return None, None, {"objects": [], "relations": []}
 
     def _label_image(self, image: Image.Image, vector) -> dict:
         with self._label_lock:
@@ -120,38 +130,58 @@ class ImageSearch:
                 prompts = [f"a catalog photo of a {name}" for name in OBJECT_CANDIDATES]
                 self._label_embeddings = self._encode_texts(prompts)
 
-        object_name, object_ambiguous = self._top_label(
-            self._label_embeddings @ vector, OBJECT_CANDIDATES,
-        )
-        if object_ambiguous:
-            object_name = self._fallback_label(
+        # FashionCLIP's zero-shot guess is the backup; the vision model (Mirage
+        # by default, see services/vision_labeler.py) looks at every image and
+        # its answer is used whenever it is a valid label. Set VLM_EVERY_IMAGE=0
+        # to ask it only about FashionCLIP's close calls.
+        every_image = os.getenv("VLM_EVERY_IMAGE", "1") != "0"
+        tag = self.labeler.tag
+        object_scores = self._label_embeddings @ vector
+        clip_object, object_ambiguous = self._top_label(object_scores, OBJECT_CANDIDATES)
+        vlm_object = vlm_color = None
+        detections = {"objects": [], "relations": []}
+        if every_image:
+            # The vision model chooses among FashionCLIP's five best guesses: Mirage is
+            # unreliable when asked to choose from the whole label list.
+            shortlist = tuple(OBJECT_CANDIDATES[j] for j in object_scores.argsort()[::-1][:5])
+            vlm_object, vlm_color, detections = self._vlm_labels(image, shortlist)
+        if not every_image and object_ambiguous:
+            vlm_object = self._fallback_label(
                 image, "What is the main product in this image?", OBJECT_CANDIDATES,
-            ) or object_name
+            )
+        object_name = vlm_object or clip_object
+        object_source = f"{tag}_visual_estimate" if vlm_object else "fashionclip_visual_estimate"
 
         color_prompts = [
             f"a catalog photo of a {color} {object_name}" for color in COLOR_CANDIDATES
         ]
-        color_name, color_ambiguous = self._top_label(
+        clip_color, color_ambiguous = self._top_label(
             self._encode_texts(color_prompts) @ vector, COLOR_CANDIDATES,
         )
-        color_source = "fashionclip_visual_estimate"
-        if color_ambiguous:
-            fallback = self._fallback_label(
+        if not every_image and color_ambiguous:
+            vlm_color = self._fallback_label(
                 image,
                 f"What is the main visible color of the {object_name}? Ignore the background.",
                 COLOR_CANDIDATES,
             )
-            if fallback:
-                color_name = fallback
-                color_source = "smolvlm2_visual_estimate"
+        color_name = vlm_color or clip_color
+        color_source = f"{tag}_visual_estimate" if vlm_color else "fashionclip_visual_estimate"
 
         return {
-            "method": "fashionclip_zero_shot_with_smolvlm2_fallback",
+            "method": f"{tag}_with_fashionclip_backup" if every_image
+                      else f"fashionclip_zero_shot_with_{tag}_fallback",
             "model": self.model_name,
+            "vision_model": VISION_MODEL_NAME,
             "object": object_name,
+            "object_source": object_source,
+            "clip_object": clip_object,
             "color": color_name,
             "color_source": color_source,
+            "clip_color": clip_color,
             "description": f"{color_name} {object_name}",
+            # Detected objects (boxes [x1, y1, x2, y2] and outlines on a 0-1000 scale of the
+            # image) and the relations between them, as positions in that list.
+            "detections": detections,
         }
 
     def index_files(

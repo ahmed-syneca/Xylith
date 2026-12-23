@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle, ArrowLeft, CalendarDays, CheckSquare, ClipboardCheck, ExternalLink, FolderPlus, Hash, Quote, RefreshCw,
-  Search, ShieldCheck, X,
+  MessageSquareText, Search, ShieldCheck, X,
 } from 'lucide-react'
 import './search.css'
 import { AnalysePanel, JobCard } from './AnalysePanel.jsx'
+import { AskPanel } from './AskPanel.jsx'
 import { ACTIVE } from './jobs.js'
 import { Card } from './Card.jsx'
 import { SkyHero } from './SkyHero.jsx'
@@ -91,6 +92,7 @@ export default function RetrievalSearch() {
   const browseKey = `${coll}|${filterIds.join(',')}`
   const browse = browseState?.key === browseKey ? browseState : null
   const [showAnalyse, setShowAnalyse] = useState(false)
+  const [showAsk, setShowAsk] = useState(false)
   const [watching, setWatching] = useState(() => new Set())  // jobs started or seen running in this page
   const current = collections.find(c => c.name === coll)
   const anyActive = collections.some(c => c.job && ACTIVE.has(c.job.status))
@@ -204,6 +206,12 @@ export default function RetrievalSearch() {
   }
   function closeCurate() { setCurating(false); writeHash(coll, result?.query || '', null, { v: null }) }
 
+  async function moreSearch() {
+    try {
+      const out = await post(`/collections/${coll}/search`, { query: result.query, limit: 60, offset: result.results.length, entities: filterIds })
+      setResult(r => ({ ...r, results: [...r.results, ...out.results], has_more: out.has_more }))
+    } catch (e) { setError(e.message) }
+  }
   async function moreBrowse() {
     try {
       const out = await post(`/collections/${coll}/browse`, { entities: filterIds, limit: 120, offset: browse.results.length })
@@ -256,6 +264,9 @@ export default function RetrievalSearch() {
         {hasImages && <button className="quiet" aria-pressed={curating} onClick={() => curating ? closeCurate() : openCurate()}>
           <ClipboardCheck {...ICON} />Curate
         </button>}
+        <button className="quiet" aria-expanded={showAsk} onClick={() => setShowAsk(v => !v)}>
+          <MessageSquareText {...ICON} />Documents
+        </button>
         <button className="quiet" aria-expanded={showAnalyse} onClick={() => setShowAnalyse(v => !v)}>
           <FolderPlus {...ICON} />Analyse a folder
         </button>
@@ -269,8 +280,8 @@ export default function RetrievalSearch() {
         return <div key={c.name} className={`rs-coll ${c.name === coll ? 'active' : ''}`}>
           <button className="rs-coll-main" onClick={() => switchCollection(c.name)} aria-pressed={c.name === coll}>
             <strong>{displayName(c.name)}</strong>
-            {running ? <span className="live"><i />{c.job.status === 'analysing' && c.job.progress?.todo
-              ? `Analysing · ${Math.round((100 * c.job.progress.done) / c.job.progress.todo)}%` : displayName(c.job.status)}</span>
+            {running ? <span className="live"><i />{['analysing', 'labelling', 'reading'].includes(c.job.status) && c.job.progress?.todo
+              ? `${displayName(c.job.status)} · ${Math.round((100 * c.job.progress.done) / c.job.progress.todo)}%` : displayName(c.job.status)}</span>
               : <span className="rec">{plural(c.assets, 'image')}{checked ? ` · checked ${shortDate(checked)}` : ''}</span>}
           </button>
           {folders.length > 0 && !running && <button className="rs-coll-rescan" onClick={() => startRescan(c.name)}
@@ -278,6 +289,9 @@ export default function RetrievalSearch() {
         </div>
       })}
     </section>
+
+    {showAsk && <AskPanel coll={coll} collections={collections} onOpen={(name, id) => { if (name !== coll) switchCollection(name); setSelected(id) }}
+      onStarted={name => { setWatching(w => new Set([...w, name])); refreshCollections().catch(e => setError(e.message)) }} onClose={() => setShowAsk(false)} />}
 
     {showAnalyse && <AnalysePanel api={get} collections={collections} onStarted={analysisStarted} onClose={() => setShowAnalyse(false)} />}
 
@@ -323,7 +337,7 @@ export default function RetrievalSearch() {
 
             {grid && <section>
               <div className="rs-grid-head">
-                <h2>{result ? plural(result.results.length, 'result') : displayName(groupName(cluster.terms))}</h2>
+                <h2>{result ? (result.date_total ? `${plural(result.date_total, 'image')} from this date` : plural(result.results.length, 'result')) : displayName(groupName(cluster.terms))}</h2>
                 {cluster && <button className="link" onClick={() => setCluster(null)}><ArrowLeft {...ICON} />All groups</button>}
                 <span className="rs-head-actions">
                   {grid.length > 0 && !selecting && <button className="link" onClick={() => setSelecting(true)}><CheckSquare {...ICON} />Select</button>}
@@ -335,11 +349,15 @@ export default function RetrievalSearch() {
                 {grid.map((r, i) => <Card key={r.id} r={r} rank={result ? i + 1 : null} coll={coll} onOpen={() => setSelected(r.id)}
                   onPick={selecting ? () => togglePick(r.id) : undefined} picked={picked.has(r.id)} />)}
               </div>
+              {result?.has_more && <div className="rs-more">
+                <button className="quiet" onClick={moreSearch}>Show more</button>
+                <span className="rec">{result.results.length.toLocaleString()} shown{result.date_total ? ` of ${result.date_total.toLocaleString()}` : ''}</span>
+              </div>}
             </section>}
 
-            {!grid && filterIds.length > 0 && browse && <section>
+            {!grid && browse && (filterIds.length > 0 || !overview?.clusters?.length || browse.total <= 120) && <section>
               <div className="rs-grid-head">
-                <h2>{plural(browse.total, 'image')}</h2>
+                <h2>{filterIds.length ? plural(browse.total, 'image') : `All ${plural(browse.total, 'image')}`}</h2>
                 <span className="rs-head-actions">
                   {!selecting && browse.total > 0 && <button className="link" onClick={() => setSelecting(true)}><CheckSquare {...ICON} />Select</button>}
                   <span className="rec">newest first</span>
@@ -356,7 +374,7 @@ export default function RetrievalSearch() {
               </div>}
             </section>}
 
-            {!grid && !filterIds.length && overview && <section>
+            {!grid && !filterIds.length && overview?.clusters?.length > 0 && <section>
               <div className="rs-grid-head">
                 <h2>Groups in this collection</h2>
                 <span className="rec">{plural(overview.clusters.length, 'group')} · {overview.date_range[0]} → {overview.date_range[1]}</span>
@@ -375,7 +393,9 @@ export default function RetrievalSearch() {
 
     {learn && <details className="rs-foot">
       <summary>How this collection was learned</summary>
-      <p>{plural(learn.vocab, 'term')} found in names, metadata and printed text, {learn.visual_terms.toLocaleString()} of them confirmed by the pictures · {plural(learn.propagated_tags, 'tag')} shared between look-alike images · {plural(learn.clusters, 'group')}</p>
+      {learn.grouped_by
+        ? <p>{plural(learn.vocab, 'term')} found in names, metadata and printed text · {plural(learn.labelled, 'image')} named by Mirage · {plural(learn.clusters, 'group')}, one per object Mirage named</p>
+        : <p>{plural(learn.vocab, 'term')} found in names, metadata and printed text, {learn.visual_terms.toLocaleString()} of them confirmed by the pictures · {plural(learn.propagated_tags, 'tag')} shared between look-alike images · {plural(learn.clusters, 'group')}</p>}
       <p>Search weights: {Object.entries(overview.weights || {}).map(([k, v]) => `${CHANNEL[k]?.label || k} ${v}`).join(' · ')}</p>
     </details>}
 
@@ -415,11 +435,15 @@ function Understood({ result, palette }) {
 
 function norm(s) { return (s || '').toLowerCase().replace(/[^0-9a-z]/g, '') }
 
+// One colour per detected object, in order (as in Mirage's own viewer)
+const DET_COLORS = ['#f2876b', '#5cc8f0', '#8ad96b', '#f5c851', '#d98ff0', '#5ee0c1', '#f07fa8', '#a3a8ff']
+
 function Detail({ coll, id, query, palette, onClose, onOpen, onEntity, act, version }) {
   const [data, setData] = useState(null)
-  const [similar, setSimilar] = useState([])
+  const [similar, setSimilar] = useState(null)
   const [tab, setTab] = useState('overview')
   const [boxes, setBoxes] = useState(true)
+  const [objs, setObjs] = useState(true)
   const [verify, setVerify] = useState(null)
   const [error, setError] = useState('')
 
@@ -427,7 +451,8 @@ function Detail({ coll, id, query, palette, onClose, onOpen, onEntity, act, vers
     get(`/collections/${coll}/assets/${id}`).then(setData).catch(e => setError(e.message))
   }, [coll, id, version])
   useEffect(() => {
-    get(`/collections/${coll}/assets/${id}/similar?limit=12`).then(setSimilar).catch(() => {})
+    setSimilar(null)
+    get(`/collections/${coll}/assets/${id}/similar?limit=24`).then(setSimilar).catch(() => setSimilar({ labelled: true, results: [] }))
   }, [coll, id])
   useEffect(() => {
     const onKey = e => e.key === 'Escape' && onClose()
@@ -444,9 +469,27 @@ function Detail({ coll, id, query, palette, onClose, onOpen, onEntity, act, vers
   if (error) return <Modal onClose={onClose}><div className="error">{error}</div></Modal>
   if (!data) return <Modal onClose={onClose}><p className="muted rs-loading">Loading…</p></Modal>
   const rec = data.record, raw = rec.raw, d = rec.derived
-  const words = d.ocr?.words || []
   const W = raw.image.width, H = raw.image.height
+  const vl = data.vlm_labels
+  // Words in the picture: Tesseract's if it ran, else the ones Mirage read (box 0-1000 -> pixels)
+  const mirageWords = (vl?.text || []).filter(t => Array.isArray(t.bbox) && t.bbox.length === 4).map(t => ({
+    text: t.text, conf: 100 * t.score, pass: 'Mirage',
+    box: [t.bbox[0] * W / 1000, t.bbox[1] * H / 1000, (t.bbox[2] - t.bbox[0]) * W / 1000, (t.bbox[3] - t.bbox[1]) * H / 1000],
+  }))
+  const tesseract = (d.ocr?.words || []).length > 0
+  const words = tesseract ? d.ocr.words : mirageWords
+  const wordsText = tesseract ? d.ocr.text : mirageWords.map(w => w.text).join(' ')
+  const listOf = v => typeof v === 'string' ? v : Array.isArray(v) ? v.map(listOf).filter(Boolean).join(', ')
+    : v && typeof v === 'object' ? Object.entries(v).map(([k, x]) => `${k.replace(/_/g, ' ')}: ${listOf(x)}`).join(' · ') : v == null ? '' : String(v)
   const hit = w => needles.some(n => norm(w.text).includes(n) && n.length >= 2)
+  // Objects the vision model detected: box [x1, y1, x2, y2] and outline polygon, on a 0-1000 scale
+  const dets = (data.vlm_labels?.detections || []).map((o, i) => ({ ...o, i, c: DET_COLORS[i % DET_COLORS.length] }))
+    .filter(o => Array.isArray(o.bbox) && o.bbox.length === 4)
+  const byIndex = Object.fromEntries(dets.map(o => [o.i, o]))
+  const rels = (data.vlm_labels?.relations || []).filter(r => byIndex[r.subject] && byIndex[r.object])
+  // boxes are on a 0-1000 scale of each side; draw in units of equal size so arrowheads keep their shape
+  const sy = H / W
+  const centre = o => [(o.bbox[0] + o.bbox[2]) / 2, ((o.bbox[1] + o.bbox[3]) / 2) * sy]
 
   return <Modal onClose={onClose}>
     <div className="rs-detail">
@@ -457,9 +500,28 @@ function Detail({ coll, id, query, palette, onClose, onOpen, onEntity, act, vers
             {words.map((w, i) => <rect key={i} x={w.box[0]} y={w.box[1]} width={w.box[2]} height={w.box[3]}
               className={hit(w) ? 'hit' : w.conf >= 60 ? 'ok' : 'low'}><title>{`${w.text} (${Math.round(w.conf)}%, ${w.pass})`}</title></rect>)}
           </svg>}
+          {objs && dets.length > 0 && <svg className="dets" viewBox={`0 0 1000 ${1000 * sy}`} preserveAspectRatio="none">
+            <defs><marker id="det-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M0 0L10 5L0 10z" fill="#e8e8e8" /></marker></defs>
+            {dets.map(o => <rect key={o.i} x={o.bbox[0]} y={o.bbox[1] * sy} width={o.bbox[2] - o.bbox[0]} height={(o.bbox[3] - o.bbox[1]) * sy}
+              stroke={o.c} className={o.kind}><title>{`${o.name} (${Math.round(o.score * 100)}%)${o.color ? `, ${o.color}` : ''}`}</title></rect>)}
+            {rels.map((r, k) => {
+              const [x1, y1] = centre(byIndex[r.subject]), [x2, y2] = centre(byIndex[r.object])
+              return <line key={k} x1={x1} y1={y1} x2={x2} y2={y2} className="rel" markerEnd="url(#det-arrow)" />
+            })}
+          </svg>}
+          {objs && dets.map(o => <span key={o.i} className="det-label" style={{ left: `${o.bbox[0] / 10}%`, top: `${o.bbox[1] / 10}%`, borderColor: o.c }}>
+            {o.name}<b style={{ color: o.c }}>{Math.round(o.score * 100)}%</b></span>)}
+          {objs && rels.map((r, k) => {
+            const [x1, y1] = centre(byIndex[r.subject]), [x2, y2] = centre(byIndex[r.object])
+            return <span key={k} className="rel-label" style={{ left: `${(x1 + x2) / 20}%`, top: `${(y1 + y2) / (20 * sy)}%` }}>{r.predicate}</span>
+          })}
         </div></div>
         <div className="row">
-          {words.length > 0 ? <label><input type="checkbox" checked={boxes} onChange={e => setBoxes(e.target.checked)} />Outline printed text · {plural(words.length, 'word')}</label> : <span />}
+          <span className="toggles">
+            {dets.length > 0 && <label><input type="checkbox" checked={objs} onChange={e => setObjs(e.target.checked)} />Show detected objects · {plural(dets.length, 'object')}{rels.length > 0 ? ` · ${plural(rels.length, 'relation')}` : ''}</label>}
+            {words.length > 0 && <label><input type="checkbox" checked={boxes} onChange={e => setBoxes(e.target.checked)} />Outline printed text · {plural(words.length, 'word')}</label>}
+          </span>
           <a className="link" href={`${R}/collections/${coll}/assets/${id}/file`} target="_blank" rel="noreferrer">Open original<ExternalLink {...ICON} /></a>
         </div>
       </div>
@@ -471,7 +533,15 @@ function Detail({ coll, id, query, palette, onClose, onOpen, onEntity, act, vers
 
         {tab === 'overview' && <div className="kv">
           <div><span>Date</span><b>{d.date} <small>from {d.date_source}</small></b></div>
-          <div><span>All dates found</span><b>{d.date_candidates.map(c => `${c.date} (${c.source})`).join(', ')}</b></div>
+          {d.date_candidates.length > 1 && <div><span>All dates found</span><b>{d.date_candidates.map(c => `${c.date} (${c.source})`).join(', ')}</b></div>}
+          {data.document && <>
+            <div><span>Document</span><b>{data.document.document} <small>text read by {data.document.text_from === 'tesseract' ? 'Tesseract' : 'Mirage'}</small></b></div>
+            {data.document.people.length > 0 && <div><span>People named</span><b>{data.document.people.map(p =>
+              `${p.name}${p.role ? ` (${p.role})` : ''}${p.address ? `, ${p.address}` : ''}`).join(' · ')}</b></div>}
+            {data.document.fields.filter(f => f.label !== 'Name').map(f => <div key={f.label}><span>{f.label}</span><b>{String(f.value)}</b></div>)}
+            {data.document.dates.length > 0 && <div><span>Dates in it</span><b>{data.document.dates.join(', ')}</b></div>}
+            {data.document.amounts.length > 0 && <div><span>Amounts</span><b>{data.document.amounts.join(', ')}</b></div>}
+          </>}
           <div><span>File</span><b>{raw.file.relative_path} · {(raw.file.bytes / 1024).toFixed(0)} KB · {raw.image.width}×{raw.image.height} {raw.image.format}</b></div>
           <div><span>SHA-256</span><b className="mono">{raw.file.sha256}</b></div>
           <div><span>Record integrity</span><b>
@@ -482,27 +552,45 @@ function Detail({ coll, id, query, palette, onClose, onOpen, onEntity, act, vers
           </b></div>
           <div><span>Colours</span><b className="swatches">{d.colours.foreground.map(c => <span key={c.name}><i style={{ background: palette?.[c.name] || c.name }} />{c.name} {Math.round(c.share * 100)}%</span>)}
             {d.colours.background && <small> background {d.colours.background}</small>}</b></div>
-          <div><span>Learned tags</span><b>{data.learned_tags.length ? data.learned_tags.map(t => `${t.term} (${Math.round(t.conf * 100)}%)`).join(', ') : '—'}</b></div>
+          {vl?.caption && <div><span>Mirage saw</span><b>{vl.caption}</b></div>}
+          {vl?.scene && Object.keys(vl.scene).length > 0 && <div><span>Scene</span><b>{listOf(vl.scene)}</b></div>}
+          <div><span>Detected</span><b>{dets.length ? dets.map(o => `${o.name}${o.color ? ` (${o.color})` : ''} ${Math.round(o.score * 100)}%`).join(', ') : data.vlm_labels ? 'Nothing detected' : 'Not labelled yet'}</b></div>
+          {dets.some(o => o.attributes && Object.keys(o.attributes).length) && <div><span>Details</span><b>{dets.filter(o => o.attributes && Object.keys(o.attributes).length)
+            .map(o => <span key={o.i} className="det-attr"><i style={{ background: o.c }} />{o.name}{o.position ? ` (${o.position})` : ''}: {listOf(o.attributes)}</span>)}</b></div>}
+          <div><span>Text in image</span><b>{words.length ? words.map(w => `“${w.text}” ${Math.round(w.conf)}%`).join(', ') : 'None found'} <small>{tesseract ? `read by ${d.ocr.engine}` : vl ? 'read by Mirage' : d.ocr.skipped || ''}</small></b></div>
+          {vl?.regions?.length > 0 && <div><span>Regions</span><b>{listOf(vl.regions)}</b></div>}
+          {vl?.events?.length > 0 && <div><span>Events</span><b>{listOf(vl.events)}</b></div>}
+          {vl?.notes?.length > 0 && <div><span>Mirage's notes</span><b>{vl.notes.join(' · ')}</b></div>}
+          {rels.length > 0 && <div><span>Relations</span><b>{rels.map(r => `${byIndex[r.subject].name} ${r.predicate} ${byIndex[r.object].name}`).join(' · ')}</b></div>}
+          <div><span>Seen by AI</span><b>{data.vlm_labels ? [[data.vlm_labels.object || 'no object named', data.vlm_labels.object_conf], [data.vlm_labels.color, data.vlm_labels.color_conf]].filter(([v]) => v).map(([v, c]) => c != null && c < 1 ? `${v} (${Math.round(c * 100)}%)` : v).join(' · ') : 'Not labelled yet'}</b></div>
+          {data.learned_tags.some(t => !t.source.startsWith('vlm') && t.source !== 'doc') && <div><span>Learned tags</span><b>{data.learned_tags.filter(t => !t.source.startsWith('vlm') && t.source !== 'doc').map(t => `${t.term} (${Math.round(t.conf * 100)}%)`).join(', ')}</b></div>}
           <div><span>Group</span><b>{data.cluster ? displayName(groupName(JSON.parse(data.cluster.terms))) : '—'}</b></div>
-          <div><span>Image model</span><b>{d.embedding_model}</b></div>
-          <div><span>Text reading</span><b>{d.ocr.engine || d.ocr.skipped || '—'} {d.ocr.passes ? `(${d.ocr.passes.join(' + ')})` : ''}</b></div>
+          <div><span>Vision model</span><b>{data.vlm_labels?.model || '—'} <small>names objects, colours, boxes, relations</small></b></div>
           <div><span>Near-duplicate hash</span><b className="mono">{d.phash}</b></div>
         </div>}
 
         {tab === 'facts' && <Facts entities={data.entities} palette={palette} onOpenEntity={onEntity} act={act} assetId={id} />}
 
         {tab === 'text' && <div className="rs-ocr">
-          {words.length === 0 ? <p className="muted">No text was found in this image.</p> :
-            <p>{d.ocr.text.split(/(\s+)/).map((t, i) => needles.some(n => n.length >= 2 && norm(t).includes(n)) ? <mark key={i}>{t}</mark> : t)}</p>}
+          {words.length === 0 ? <p className="muted">No text was found in this image.</p> : <>
+            <p className="muted">Read by {tesseract ? 'Tesseract' : 'Mirage'}.</p>
+            <p>{wordsText.split(/(\s+)/).map((t, i) => needles.some(n => n.length >= 2 && norm(t).includes(n)) ? <mark key={i}>{t}</mark> : t)}</p></>}
         </div>}
 
         {tab === 'meta' && <pre className="rs-json">{JSON.stringify({ file: raw.file, image: raw.image, exif: raw.exif, iptc: raw.iptc, info: raw.info }, null, 2)}</pre>}
 
-        {tab === 'similar' && <div className="rs-similar">
-          {similar.map(s => <button key={s.id} onClick={() => onOpen(s.id)} title={`similarity ${s.score.toFixed(3)}`}>
-            <img loading="lazy" src={`${R}/collections/${coll}/assets/${s.id}/thumb`} alt="" />
-          </button>)}
-        </div>}
+        {tab === 'similar' && (!similar ? <p className="muted">Comparing Mirage's labels…</p>
+          : !similar.labelled ? <p className="muted">Mirage hasn't labelled this image yet, so there is nothing to compare. Run Analyse folder to label it.</p>
+          : similar.results.length === 0 ? <p className="muted">No other labelled image shares this object, colour or detected things ({similar.compared_with} labelled images compared).</p>
+          : <>
+            <p className="muted">Matched on what Mirage saw: object, colour, detected things and relations. {similar.compared_with} labelled images compared.</p>
+            <div className="rs-similar">
+              {similar.results.map(s => <button key={s.id} onClick={() => onOpen(s.id)} title={`Shared: ${s.shared.join(', ')}`}>
+                <img loading="lazy" src={`${R}/collections/${coll}/assets/${s.id}/thumb`} alt="" />
+                <span className="why">{s.shared.join(' · ')}</span>
+              </button>)}
+            </div>
+          </>)}
       </div>
     </div>
   </Modal>

@@ -3,6 +3,7 @@ import './App.css'
 import './graph.css'
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
+const MAX_BATCH_FILES = 600  // same limit as the backend's ingest route
 async function request(path, options = {}) {
   const response = await fetch(`${API}${path}`, options)
   if (!response.ok) {
@@ -95,6 +96,7 @@ export default function App() {
   }
   async function uploadFiles(event) {
     event.preventDefault(); if (!workspace || !files.length) return
+    if (files.length > MAX_BATCH_FILES) { setError(`A batch can contain at most ${MAX_BATCH_FILES} files; ${files.length} are selected. Upload them in smaller batches.`); return }
     setBusy(true); setError('')
     try { const body = new FormData(); files.forEach(file => body.append('files', file)); setBatch(await request(`/api/workspaces/${workspace.id}/ingest`, { method: 'POST', body })); setFiles([]) }
     catch (e) { setError(e.message) } finally { setBusy(false) }
@@ -303,7 +305,9 @@ function AssetList({ assets, workspaceId, review = false, onReview, reviewState 
   const visibleAssets = assets.slice(0, visibleCount)
   return <><div className={`asset-list ${compact ? 'compact' : ''}`}>{visibleAssets.map(asset => {
     const action = reviewState[asset.id] || {}
-    return <article className="asset" key={asset.id}><div className="asset-top"><div><strong>{asset.filename || asset.id}</strong><span>{asset.media_type} · {asset.status || 'retrieved'}</span></div>{review && <div className="review-action"><button className="approve" disabled={action.busy || asset.approved} onClick={() => onReview(asset, { approved: true, status: 'approved' })}>{action.busy ? 'Approving…' : asset.approved ? 'Approved ✓' : 'Approve'}</button>{action.message && <span role="status">{action.message}</span>}</div>}</div>{workspaceId && asset.media_type?.startsWith('image/') && <img className="asset-preview" src={`${API}/api/workspaces/${workspaceId}/assets/${asset.id}/file`} alt={asset.filename || 'Uploaded image preview'} loading="lazy" decoding="async" width="180" height="180" />}{workspaceId && asset.media_type === 'application/pdf' && <a className="file-link" href={`${API}/api/workspaces/${workspaceId}/assets/${asset.id}/file`} target="_blank" rel="noreferrer">Open PDF preview</a>}{asset.score != null && <span className="score">score {Number(asset.score).toFixed(3)} · {(asset.retrieved_by || []).join(' + ')}</span>}{asset.text && <p className="excerpt">{asset.text.slice(0, compact ? 420 : 800)}{asset.text.length > (compact ? 420 : 800) ? '…' : ''}</p>}{asset.metadata && <details><summary>Extracted metadata</summary><pre>{JSON.stringify(asset.metadata, null, 2)}</pre></details>}{review && <MetadataEditor asset={asset} reviewState={action} onSave={metadata => onReview(asset, { metadata })} />}</article>
+    // Each record names its own workspace; the list can briefly be the previous workspace's after switching.
+    const fileWorkspace = asset.workspace_id || workspaceId
+    return <article className="asset" key={asset.id}><div className="asset-top"><div><strong>{asset.filename || asset.id}</strong><span>{asset.media_type} · {asset.status || 'retrieved'}</span></div>{review && <div className="review-action"><button className="approve" disabled={action.busy || asset.approved} onClick={() => onReview(asset, { approved: true, status: 'approved' })}>{action.busy ? 'Approving…' : asset.approved ? 'Approved ✓' : 'Approve'}</button>{action.message && <span role="status">{action.message}</span>}</div>}</div>{fileWorkspace && asset.media_type?.startsWith('image/') && <img className="asset-preview" src={`${API}/api/workspaces/${fileWorkspace}/assets/${asset.id}/file`} alt={asset.filename || 'Uploaded image preview'} loading="lazy" decoding="async" width="180" height="180" />}{fileWorkspace && asset.media_type === 'application/pdf' && <a className="file-link" href={`${API}/api/workspaces/${fileWorkspace}/assets/${asset.id}/file`} target="_blank" rel="noreferrer">Open PDF preview</a>}{asset.score != null && <span className="score">score {Number(asset.score).toFixed(3)} · {(asset.retrieved_by || []).join(' + ')}</span>}{asset.text && <p className="excerpt">{asset.text.slice(0, compact ? 420 : 800)}{asset.text.length > (compact ? 420 : 800) ? '…' : ''}</p>}{asset.metadata && <details><summary>Extracted metadata</summary><pre>{JSON.stringify(asset.metadata, null, 2)}</pre></details>}{review && <MetadataEditor asset={asset} reviewState={action} onSave={metadata => onReview(asset, { metadata })} />}</article>
   })}</div>{visibleCount < assets.length && <button className="quiet load-more" onClick={() => setVisibleCount(count => count + 24)}>Load 24 more ({assets.length - visibleCount} remaining)</button>}</>
 }
 function MetadataEditor({ asset, onSave, reviewState = {} }) { const [value, setValue] = useState(JSON.stringify(asset.metadata || {}, null, 2)); return <details><summary>Edit metadata JSON</summary><div className="editor"><textarea value={value} onChange={e => setValue(e.target.value)} rows={7} /><button className="quiet" disabled={reviewState.busy} onClick={() => { try { onSave(JSON.parse(value)) } catch { window.alert('Enter valid JSON first.') } }}>{reviewState.busy ? 'Saving…' : 'Save correction'}</button>{reviewState.message && <span role="status">{reviewState.message}</span>}</div></details> }

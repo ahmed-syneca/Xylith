@@ -14,7 +14,7 @@ from typing import Callable
 
 import numpy as np
 
-from .embed import Embedder, get_embedder
+from .embed import ENABLED as SIGLIP_ENABLED, Embedder, get_embedder
 from .extract import extract
 from .store import Store, flatten_values
 
@@ -30,7 +30,8 @@ def ingest_folder(store: Store, folder: str | Path, embedder: Embedder | None = 
     changed files are fully re-extracted. Files that fail are reported, never silently dropped.
     ``should_stop`` is checked between batches; a stopped run resumes where it left off next time,
     because everything already stored is skipped as unchanged."""
-    embedder = embedder or get_embedder()
+    # image vectors only when the picture-similarity model is switched on (off by default: Mirage only)
+    embedder = embedder or (get_embedder() if SIGLIP_ENABLED else None)
     folder = Path(folder).resolve()
     files = list_images(folder)
     seen = {}
@@ -68,11 +69,12 @@ def ingest_folder(store: Store, folder: str | Path, embedder: Embedder | None = 
             for p, r in zip(chunk, results):
                 if isinstance(r, Exception):
                     stats["failed"].append({"path": str(p), "error": f"{type(r).__name__}: {r}"})
-            vecs = embedder.images([r[1] for _, r in ok]) if ok else []
+            vecs = embedder.images([r[1] for _, r in ok]) if ok and embedder else [None] * len(ok)
             t2 = time.time()
             for (p, (record, _)), v in zip(ok, vecs):
-                record["derived"]["embedding_model"] = embedder.model_id
-                store.upsert(record, v, embedder.model_id)
+                model_id = embedder.model_id if embedder else None
+                record["derived"]["embedding_model"] = model_id
+                store.upsert(record, v, model_id)
                 stats["ocr_run"] += bool(record["derived"]["ocr"].get("engine"))
             t3 = time.time()
             stats["indexed"] += len(ok)
@@ -107,13 +109,22 @@ def _auc(scores: np.ndarray, pos: np.ndarray) -> float:
 
 def learn(store: Store, embedder: Embedder | None = None, k: int = 15, max_terms: int = 3000,
           visual_auc: float = 0.8) -> dict:
-    """Mine vocabulary, ground it visually, propagate tags, cluster, and tune channel weights."""
-    embedder = embedder or get_embedder()
+    """Mine vocabulary, ground it visually, propagate tags, cluster, and tune channel weights.
+
+    With the picture-similarity model off (the default, Mirage only) there are no image vectors:
+    the vocabulary is still mined from the collection's text, nothing is grounded or propagated,
+    and the groups are the objects Mirage named (see _learn_without_vectors)."""
     t0 = time.time()
     ids, V = store.matrix()
+    use_vectors = len(ids) > 0
+    if use_vectors:
+        embedder = embedder or get_embedder()
+    else:
+        ids = np.array([r[0] for r in store.db.execute("SELECT id FROM assets ORDER BY id")], np.int64)
     n = len(ids)
-    if n < 10:
-        return {"error": "need at least 10 indexed images"}
+    # picture-vector groups need a few images to compare; Mirage's object groups work from the first one
+    if n < (10 if use_vectors else 1):
+        return {"error": "need at least 10 indexed images" if use_vectors else "no images yet"}
     pos = {int(a): i for i, a in enumerate(ids)}
 
     # 1. vocabulary from every text field the collection has (names, folders, metadata, OCR)
@@ -143,6 +154,8 @@ def learn(store: Store, embedder: Embedder | None = None, k: int = 15, max_terms
     vocab = [t for t, c in df.most_common() if lo <= c <= hi][:max_terms]
 
     # 2. visual grounding: does the image model separate images that mention the term from the rest?
+    if not use_vectors:
+        return _learn_without_vectors(store, t0, n, vocab, df, field_df)
     term_vecs = np.concatenate([embedder.texts(vocab[i:i + 64]) for i in range(0, len(vocab), 64)]) \
         if vocab else np.zeros((0, V.shape[1]))
     sims = V @ term_vecs.T if len(vocab) else np.zeros((n, 0))  # n x T
@@ -248,7 +261,42 @@ def learn(store: Store, embedder: Embedder | None = None, k: int = 15, max_terms
     return summary
 
 
-CLUSTER_NAMES_VERSION = 3
+def _learn_without_vectors(store: Store, t0: float, n: int, vocab: list[str], df: Counter,
+                           field_df: dict[str, Counter]) -> dict:
+    """learn() for Mirage only: text vocabulary (nothing is visual), no propagated tags, and one group
+    per object Mirage named (images it has not labelled, or named nothing in, are in no group)."""
+    from .vlm import ensure_schema
+
+    rows = [(t, int(df[t]), math.log(n / df[t]), json.dumps({f: field_df[f][t] for f in field_df if field_df[f][t]}),
+             0.5, "text") for t in vocab]
+    with store.lock, store.db:
+        store.db.execute("DELETE FROM vocab")
+        store.db.executemany("INSERT INTO vocab VALUES(?,?,?,?,?,?)", rows)
+    store.set_tags([])  # tags spread by picture similarity no longer apply
+
+    ensure_schema(store)
+    labelled = store.db.execute("SELECT asset_id, object, coalesce(object_conf, 1.0) FROM vlm_labels "
+                                "WHERE object IS NOT NULL AND asset_id IN (SELECT id FROM assets)").fetchall()
+    group_of = {o: g for g, o in enumerate(sorted({o for _, o, _ in labelled}))}
+    with store.lock, store.db:
+        store.db.execute("DELETE FROM clusters")
+        store.db.executemany("INSERT INTO clusters VALUES(?,?,?)",
+                             [(aid, group_of[o], float(c)) for aid, o, c in labelled])
+    name_clusters(store)
+
+    weights = {"keyword": 1.0, "keyword_any": 0.25, "ident": 3.0, "vector": 0.0, "tags": 0.1, "colour": 0.6,
+               "vlm": 2.0}
+    store.set_setting("weights", weights)
+    summary = {"assets": n, "vocab": len(vocab), "visual_terms": 0, "propagated_tags": 0,
+               "clusters": len(group_of), "grouped_by": "Mirage object labels", "labelled": len(labelled),
+               "weights": weights, "seconds": round(time.time() - t0, 1), "top_visual_terms": []}
+    from .entities import build as build_entities
+    summary["entities"] = build_entities(store)
+    store.set_setting("learn_summary", summary)
+    return summary
+
+
+CLUSTER_NAMES_VERSION = 6
 
 
 def _compound(term: str, words: set[str]) -> bool:
@@ -269,8 +317,9 @@ def _compound(term: str, words: set[str]) -> bool:
 
 def name_clusters(store: Store, max_terms: int = 3) -> int:
     """Name each visual group by the words that are much more common inside it than outside: words from
-    file names, folders and confidently read text, never filler words ('the'), glued folder names or
-    metadata field values. Groups with no such word are called 'Mixed'."""
+    file names, folders, confidently read text and the vision model's object names (retrieval/vlm.py),
+    never filler words ('the'), glued folder names or metadata field values. Groups with no such word
+    are called 'Mixed'."""
     from .entities import STOP, hidden_concepts
     from .text import word_tokens
 
@@ -293,6 +342,13 @@ def name_clusters(store: Store, max_terms: int = 3) -> int:
         words |= {t for t in toks if t.isalpha() and len(t) >= 3}
         docs[aid] = toks
     hidden = hidden_concepts(store)
+    # what the vision model saw (e.g. 'cap', 'sari'): the only names a collection of numbered files has
+    seen: set[str] = set()
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='tags'").fetchone():
+        for aid, term in db.execute("SELECT asset_id, term FROM tags WHERE source = 'vlm' AND conf >= 0.5"):
+            if aid in docs and term.isalpha() and len(term) >= 3:
+                docs[aid].add(term)
+                seen.add(term)
     # camera and scanner prefixes (IMG_4801, DSC0042): the word mostly sits right before a number
     numbered = Counter()
     for (key,) in db.execute("SELECT key FROM entities WHERE type = 'identifier'"):
@@ -302,6 +358,7 @@ def name_clusters(store: Store, max_terms: int = 3) -> int:
     usable = [t for t, fields in vocab.items()
               if t not in STOP and t not in hidden and any(fields.get(k) for k in ("name", "folder", "ocr"))
               and not _compound(t, words) and numbered[t] < 0.5 * max(fields.get("name", 0), 1)]
+    usable += [t for t in seen - set(usable) if t not in STOP and t not in hidden]
     n = len(docs)
     folder_n = Counter(folders.values())
     overall = Counter(t for d in docs.values() for t in d if t in set(usable))
@@ -314,6 +371,10 @@ def name_clusters(store: Store, max_terms: int = 3) -> int:
             if p_in >= 0.2 and p_in >= 1.5 * p_all:  # common here, and clearly more common than elsewhere
                 scored.append((p_in * math.log(p_in / p_all + 1e-6), t))
         top = [t for _, t in sorted(scored, reverse=True)[:max_terms]]
+        if not top and inside:  # a group that is most of the collection: the word most of it shares
+            t, k = inside.most_common(1)[0]
+            if k / len(aids) >= 0.5:
+                top = [t]
         if not top:  # no distinctive word: the folder most of the group sits in, if any
             f, k = Counter(folders.get(a, "") for a in aids).most_common(1)[0]
             if f and k / len(aids) >= 0.4 and k / len(aids) >= 1.2 * folder_n[f] / n:

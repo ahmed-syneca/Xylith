@@ -6,12 +6,13 @@ from threading import Lock
 from uuid import uuid4
 
 from PIL import Image, UnidentifiedImageError
+from paths import data_root
 from qdrant_client import QdrantClient, models
 from services.vision_labeler import (
     COLOR_LABELS,
     MODEL_NAME as VISION_MODEL_NAME,
     OBJECT_LABELS,
-    SmolVLM2Labeler,
+    LFMVisionLabeler,
 )
 
 
@@ -25,7 +26,7 @@ LABEL_SCORE_MARGIN = 0.01
 
 class ImageSearch:
     def __init__(self):
-        data_dir = Path(os.getenv("XYLITH_DATA_DIR", "./data"))
+        data_dir = data_root()
         data_dir.mkdir(parents=True, exist_ok=True)
 
         self.image_dir = data_dir / "images"
@@ -43,7 +44,7 @@ class ImageSearch:
         self._model_lock = Lock()
         self._label_embeddings = None
         self._label_lock = Lock()
-        self.labeler = SmolVLM2Labeler()
+        self.labeler = LFMVisionLabeler()
 
         if not self.client.collection_exists(self.collection):
             self.client.create_collection(
@@ -58,7 +59,7 @@ class ImageSearch:
     def model_version(self) -> str:
         # Include the labeler so an index made with the previous classifier is
         # considered stale and its metadata gets regenerated.
-        return f"{self.model_name}+fashionclip-labels-v1+{VISION_MODEL_NAME}"
+        return f"{self.model_name}+fashionclip-labels-v2+{VISION_MODEL_NAME}"
 
     @property
     def model(self):
@@ -111,7 +112,7 @@ class ImageSearch:
         try:
             return self.labeler.choose_label(image, question, candidates)
         except Exception:
-            logger.warning("SmolVLM2 could not resolve a visual label", exc_info=True)
+            logger.warning("LFM2.5-VL could not resolve a visual label", exc_info=True)
             return None
 
     def _label_image(self, image: Image.Image, vector) -> dict:
@@ -120,37 +121,49 @@ class ImageSearch:
                 prompts = [f"a catalog photo of a {name}" for name in OBJECT_CANDIDATES]
                 self._label_embeddings = self._encode_texts(prompts)
 
-        object_name, object_ambiguous = self._top_label(
+        # FashionCLIP's zero-shot guess is the backup; LFM2.5-VL looks at
+        # every image and its answer is used whenever it is a valid label.
+        # Set VLM_EVERY_IMAGE=0 to ask it only about FashionCLIP's close calls
+        # (about 0.6 s instead of ~11 s per image on CPU).
+        every_image = os.getenv("VLM_EVERY_IMAGE", "1") != "0"
+
+        clip_object, object_ambiguous = self._top_label(
             self._label_embeddings @ vector, OBJECT_CANDIDATES,
         )
-        if object_ambiguous:
-            object_name = self._fallback_label(
+        vlm_object = None
+        if every_image or object_ambiguous:
+            vlm_object = self._fallback_label(
                 image, "What is the main product in this image?", OBJECT_CANDIDATES,
-            ) or object_name
+            )
+        object_name = vlm_object or clip_object
+        object_source = "lfm2.5vl_visual_estimate" if vlm_object else "fashionclip_visual_estimate"
 
         color_prompts = [
             f"a catalog photo of a {color} {object_name}" for color in COLOR_CANDIDATES
         ]
-        color_name, color_ambiguous = self._top_label(
+        clip_color, color_ambiguous = self._top_label(
             self._encode_texts(color_prompts) @ vector, COLOR_CANDIDATES,
         )
-        color_source = "fashionclip_visual_estimate"
-        if color_ambiguous:
-            fallback = self._fallback_label(
+        vlm_color = None
+        if every_image or color_ambiguous:
+            vlm_color = self._fallback_label(
                 image,
                 f"What is the main visible color of the {object_name}? Ignore the background.",
                 COLOR_CANDIDATES,
             )
-            if fallback:
-                color_name = fallback
-                color_source = "smolvlm2_visual_estimate"
+        color_name = vlm_color or clip_color
+        color_source = "lfm2.5vl_visual_estimate" if vlm_color else "fashionclip_visual_estimate"
 
         return {
-            "method": "fashionclip_zero_shot_with_smolvlm2_fallback",
+            "method": "lfm2.5vl_with_fashionclip_backup" if every_image
+                      else "fashionclip_zero_shot_with_lfm2.5vl_fallback",
             "model": self.model_name,
             "object": object_name,
+            "object_source": object_source,
+            "clip_object": clip_object,
             "color": color_name,
             "color_source": color_source,
+            "clip_color": clip_color,
             "description": f"{color_name} {object_name}",
         }
 

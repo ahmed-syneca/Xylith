@@ -20,7 +20,7 @@ Data is kept under `backend/data/` by default; set `XYLITH_DATA_DIR` to change i
 ## Backend file map
 
 - `main.py` — creates the FastAPI app and attaches the studio, image-search (`/api/retrieval`) and LedgerLens (`/api/ledgerlens`) route groups.
-- `retrieval/` — image search: lossless extraction, CPU image model, per-collection learning, hybrid query.
+- `retrieval/` — image search: lossless extraction, then Mirage (Cactus-Compute/mirage, 22 MB) names each image's objects, colours, boxes and relations; search, groups and "More like this" use only those labels plus file names, metadata and printed text. The SigLIP2 picture-similarity model is off unless `RETRIEVAL_SIGLIP=1`.
 - `app/` — LedgerLens finance-PDF assistant (its data lives in `data/ledgerlens/`).
 - `app_state.py` — shared data folder, database connections, manifest, and workspace path helper.
 - `schemas.py` — request-body validation models.
@@ -31,7 +31,7 @@ Data is kept under `backend/data/` by default; set `XYLITH_DATA_DIR` to change i
 - `routers/images.py` — single-image upload, visual search, and image-file serving.
 - `services/ingestion.py` — batch extraction and background visual-index workflows.
 - `image_search.py` — FashionCLIP embeddings and Qdrant vector indexing/search.
-- `services/vision_labeler.py` — SmolVLM2 model loading, image prompt, and object/color label parsing.
+- `services/vision_labeler.py` — LFM2.5-VL-450M model loading, image prompt, and object/color label parsing.
 - `exif_services.py` — EXIF and file metadata extraction via ExifTool.
 - `ocr_service.py` — OCR and text-layout extraction.
 - `graph_db.py` — Kuzu graph storage and relationship queries.
@@ -39,7 +39,7 @@ Data is kept under `backend/data/` by default; set `XYLITH_DATA_DIR` to change i
 
 Run `uvicorn main:app --reload` from this `backend/` folder, as before.
 
-SmolVLM2 is lazy-loaded the first time an image is ingested or reindexed. Its model files must be downloaded once; after that it can label images offline. FashionCLIP remains the image/text embedding model for similarity search. Existing images can be relabeled from the Playground with **Index existing images**.
+LFM2.5-VL-450M is lazy-loaded the first time an image is ingested or reindexed. Its model files must be downloaded once; after that it can label images offline. FashionCLIP remains the image/text embedding model for similarity search. Existing images can be relabeled from the Playground with **Index existing images**.
 
 ## LedgerLens (finance PDFs)
 

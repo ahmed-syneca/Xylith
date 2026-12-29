@@ -20,9 +20,11 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from . import docqa as Q
+from . import ner as N
 from .store import Store
+from .text import fold_ident, identifiers, word_tokens
 
-VERSION = 13  # bump when docqa's rules change, so every image is checked again
+VERSION = 17  # bump when docqa's rules change, so every image is checked again
 SOURCE = "doc"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS doc_info(asset_id INTEGER PRIMARY KEY, document TEXT, people TEXT,
@@ -30,8 +32,13 @@ CREATE TABLE IF NOT EXISTS doc_info(asset_id INTEGER PRIMARY KEY, document TEXT,
 CREATE INDEX IF NOT EXISTS doc_info_document ON doc_info(document);
 CREATE TABLE IF NOT EXISTS doc_text(asset_id INTEGER PRIMARY KEY, text TEXT, describe TEXT, version INTEGER,
   read_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS doc_text_mirage(asset_id INTEGER PRIMARY KEY, text TEXT, describe TEXT, version INTEGER,
+  read_at TEXT DEFAULT CURRENT_TIMESTAMP);
 """
-TEXT_VERSION = 2  # bump when the way documents are read changes, so they are read again
+# Two ways of reading a document, kept apart so they can be compared on the same images:
+# "full" (the Documents tab): Mirage + PaddleOCR; "mirage" (the Mirage-only tab): Mirage alone.
+TABLES = {"full": "doc_text", "mirage": "doc_text_mirage"}
+TEXT_VERSION = 3  # bump when the way documents are read changes, so they are read again
 ID_FIELDS = ("id_number", "pan_number", "vid")
 ASIDE = {"documents", "document", "docs", "papers", "files", "records", "list", "all", "show", "find", "get",
          "details", "detail", "info", "information", "about", "everything", "s", "of"}
@@ -61,19 +68,22 @@ def _has(store: Store, table: str) -> bool:
     return bool(store.db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone())
 
 
-def read_documents(store: Store, progress=None, should_stop=None) -> dict[str, Any]:
+def read_documents(store: Store, progress=None, should_stop=None, reader: str = "full") -> dict[str, Any]:
     """The Documents tab's job: read the text of every image not read yet, and nothing else (no
-    object or colour naming). Each image: Mirage finds the lines, cards and text blocks are read
-    again close up (docqa.close_read), every line is read again by PaddleOCR (lineocr.py), then the
-    fields are picked out (index_pending)."""
+    object or colour naming). Each image: Mirage looks at it (its description, and a sideways photo
+    is turned upright), PaddleOCR finds and reads every piece of text on it (lineocr.read_page),
+    Mirage's reading fills in what PaddleOCR missed, then the fields are picked out (index_pending).
+    Without PaddleOCR's detector, Mirage's lines are read close up and again line by line instead.
+    reader="mirage" (the Mirage-only tab): Mirage alone reads, its parts close up; no PaddleOCR."""
     import time
     from PIL import Image, ImageOps
     from services.vision_labeler import get_labeler
-    from .lineocr import available, reread
+    from .lineocr import available, full_speed, merge, page_available, read_page, reread
 
     ensure_schema(store)
+    table = TABLES[reader]
     todo = store.db.execute(
-        "SELECT a.id, a.path FROM assets a LEFT JOIN doc_text t ON t.asset_id = a.id "
+        f"SELECT a.id, a.path FROM assets a LEFT JOIN {table} t ON t.asset_id = a.id "
         "WHERE t.asset_id IS NULL OR t.version < ? ORDER BY a.id", (TEXT_VERSION,)).fetchall()
     stats: dict[str, Any] = {"todo": len(todo), "done": 0, "read": 0, "failed": [], "elapsed": 0.0}
     t0 = time.time()
@@ -93,18 +103,37 @@ def read_documents(store: Store, progress=None, should_stop=None) -> dict[str, A
             progress(p)
 
     if todo:
+        full_speed()  # not on the slow cores while you work in another window
         labeler = get_labeler()
         if getattr(labeler, "tag", "") != "mirage":
             raise RuntimeError("Reading documents needs Mirage as the vision model")
-        describe = labeler._load().describe
-        use_paddle = available()
+        try:
+            describe = labeler._load().describe
+        except ModuleNotFoundError as exc:  # the server was started with a Python that lacks Mirage
+            import sys
+            raise RuntimeError(f"Mirage is not installed in the Python running the backend ({sys.executable}). "
+                               "Stop the backend and start it with backend\\start.ps1 (it uses the project's .venv)") from exc
+        use_paddle = reader == "full" and available()
+        whole_page = reader == "full" and page_available()
         report()
 
-        def second_read(aid, path, image, scene, lines, used):
-            """PaddleOCR's line-by-line reading; runs while Mirage looks at the next image."""
+        def second_read(aid, path, image, scene, lines, used, page_mode):
+            """PaddleOCR's reading; runs while Mirage looks at the next image. A full page: PaddleOCR
+            finds and reads every piece of text. A card: each line Mirage found is read again (the
+            reading the card rules were tuned on), then any text Mirage missed altogether is added."""
             changed = 0
-            if len(lines) >= 3 and use_paddle:
-                lines, changed = reread(image, lines)
+            page = read_page(image) if page_mode else None
+            if page:
+                lines = merge(page, lines)
+                changed = sum(1 for t in lines if t.get("read_by") == "paddleocr")
+            else:
+                if len(lines) >= 3 and use_paddle:
+                    lines, changed = reread(image, lines)
+                if whole_page:
+                    missed = [p for p in read_page(image, skip=lines) or []
+                              if p["score"] >= 0.6 and len(re.sub(r"[^A-Za-z0-9]", "", p["text"])) >= 3]
+                    lines = lines + [{**p, "added": "missed by Mirage"} for p in missed]
+                    changed += len(missed)
             lines = [{**t, "bbox": [round(float(v), 1) for v in t["bbox"]], "score": round(float(t["score"]), 3)}
                      for t in lines]
             slim = {**scene, "objects": [{k: v for k, v in o.items() if k != "mask"}
@@ -116,7 +145,7 @@ def read_documents(store: Store, progress=None, should_stop=None) -> dict[str, A
             try:
                 aid, path, lines, slim = future.result()
                 with store.lock, store.db:  # one short write: the page's reads never wait on this
-                    store.db.execute("INSERT OR REPLACE INTO doc_text(asset_id, text, describe, version) "
+                    store.db.execute(f"INSERT OR REPLACE INTO {table}(asset_id, text, describe, version) "
                                      "VALUES(?,?,?,?)", (aid, json.dumps(lines), json.dumps(slim), TEXT_VERSION))
                     store.db.execute("DELETE FROM doc_info WHERE asset_id=?", (aid,))
                 stats["read"] += 1
@@ -139,7 +168,9 @@ def read_documents(store: Store, progress=None, should_stop=None) -> dict[str, A
                     scene = {**scene, "turned": turned}
                     lines = Q.text_items(scene)
                     used = 0
-                    if len(lines) < 25:  # a card or form on a page: read its parts close up; a full page gains nothing
+                    W, H = image.size  # a full page: many real words, or a tall page scanned or photographed
+                    page_mode = whole_page and (Q._real_words(lines) >= 40 or (H >= 1.2 * W and max(W, H) >= 1000))
+                    if not page_mode and len(lines) < 25:  # a card or form on a page: read its parts close up; a full page gains nothing
                         closer, used = Q.close_read(describe, image, scene)
                         if closer is not None:
                             lines = closer
@@ -150,7 +181,7 @@ def read_documents(store: Store, progress=None, should_stop=None) -> dict[str, A
                     continue
                 if waiting is not None:
                     save(waiting)
-                waiting = pool.submit(second_read, aid, path, image, scene, lines, used)
+                waiting = pool.submit(second_read, aid, path, image, scene, lines, used, page_mode)
                 waiting.path = path
             if waiting is not None:
                 save(waiting)
@@ -159,19 +190,70 @@ def read_documents(store: Store, progress=None, should_stop=None) -> dict[str, A
     return stats
 
 
-def lines_for(store: Store, aid: int) -> tuple[list[dict], str]:
+def tables_for(store: Store, aid: int, reader: str = "full") -> list[dict]:
+    """Tables on the document ([{columns, rows}]), rebuilt from where each piece of text sits (layout.py)."""
+    return _page(store, aid, reader)[1]
+
+
+def _page(store: Store, aid: int, reader: str = "full", tables_only: bool = True) -> tuple[list[dict], list[dict]]:
+    """(the stored pieces of text, the tables made of them). Without tables_only, the pieces are the
+    running text: each table's cells are taken out and each of its rows put back as one line where the
+    table is, so a parts list printed beside numbered notes does not run into them."""
+    table = TABLES[reader]
+    if not _has(store, table):
+        return [], []
+    row = store.db.execute(f"SELECT text FROM {table} WHERE asset_id=?", (aid,)).fetchone()
+    if not row or not row[0]:
+        return [], []
+    key = hashlib.sha1(row[0].encode()).digest()
+    if key not in _PAGES:  # the list asks for the same page's tables and text several times
+        if len(_PAGES) > 500:
+            _PAGES.clear()
+        _PAGES[key] = _page_of(json.loads(row[0]))
+    got, text, found = _PAGES[key]
+    return (got if tables_only else text), found
+
+
+_PAGES: dict[bytes, tuple[list[dict], list[dict], list[dict]]] = {}
+
+
+def _page_of(stored: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """(the pieces, the running text's pieces, the tables)."""
+    from .layout import _dedupe, tables
+    got = [t for t in stored if (t.get("text") or "").strip() and t.get("bbox") and len(t["bbox"]) == 4]
+    pieces = _dedupe(got)  # the page was looked at twice: a piece repeating another in place
+    cells: list[list[dict]] = []
+    found = tables(pieces, cells)
+    if not found:
+        return got, pieces, found
+    inside = {id(c) for group in cells for c in group}
+    out = [p for p in pieces if id(p) not in inside]
+    for n, (t, group) in enumerate(zip(found, cells)):
+        box = [min(c["bbox"][0] for c in group), min(c["bbox"][1] for c in group),
+               max(c["bbox"][2] for c in group), max(c["bbox"][3] for c in group)]
+        for k, r in enumerate([t["columns"]] + t["rows"]):  # one line a row, cells split by " | "
+            out.append({"text": " | ".join(c if c else "-" for c in r), "bbox": box, "score": 1.0,
+                        "table_row": (n, k)})
+    return got, out, found
+
+
+def lines_for(store: Store, aid: int, reader: str = "full") -> tuple[list[dict], str]:
     """The image's text as lines in reading order, and which reader it came from: the Documents
-    tab's careful reading (doc_text) when there is one, else what image labelling read (vlm_labels),
-    else Tesseract's page text."""
-    if _has(store, "doc_text"):
-        row = store.db.execute("SELECT text FROM doc_text WHERE asset_id=?", (aid,)).fetchone()
+    tab's careful reading (doc_text) when there is one, else the Mirage-only tab's, else what image
+    labelling read (vlm_labels), else Tesseract's page text. reader="mirage": the Mirage-only tab's
+    reading and nothing else."""
+    for table in (["doc_text_mirage"] if reader == "mirage" else ["doc_text", "doc_text_mirage"]):
+        if not _has(store, table):
+            continue
+        row = store.db.execute(f"SELECT text FROM {table} WHERE asset_id=?", (aid,)).fetchone()
         if row and row[0]:
             got = json.loads(row[0])
-            items = [{"text": t.get("text") or "", "bbox": t.get("bbox") or [0, 0, 0, 0], "score": t.get("score") or 0}
-                     for t in got if (t.get("text") or "").strip()]
+            items = _page(store, aid, "mirage" if table == "doc_text_mirage" else "full", tables_only=False)[0]
             lines = [{"text": ln["text"]} for ln in Q.reading_order(items)]
             if lines:
                 return lines, "mirage + paddleocr" if any(t.get("read_by") == "paddleocr" for t in got) else "mirage"
+    if reader == "mirage":
+        return [], "none"
     mirage: list[dict] = []
     reread = False
     if _has(store, "vlm_labels"):
@@ -196,6 +278,40 @@ def _looks_like_document(f: dict, lines: list[dict]) -> bool:
     return f["document"] != "Document" or (bool(f.get("people")) and words >= 10) or words >= 25
 
 
+def caption(store: Store, aid: int) -> dict | None:
+    """What Mirage said about the picture when the Documents tab read it: its one-line description
+    ("white document with blue bar, black text blocks, barcode"), the scene and the regions it saw."""
+    row = next((r for t in TABLES.values() if _has(store, t)
+                and (r := store.db.execute(f"SELECT describe FROM {t} WHERE asset_id=?", (aid,)).fetchone()) and r[0]), None)
+    if not row:
+        return None
+    from .vlm import reasoning_parts
+    d = json.loads(row[0])
+    scene = d.get("scene") if isinstance(d.get("scene"), dict) else {}
+    return {"caption": reasoning_parts(d.get("reasoning"))[0],
+            "scene": {k: v for k, v in scene.items() if isinstance(v, str)},
+            "regions": [r.get("name") for r in d.get("regions") or [] if isinstance(r, dict) and r.get("name")]}
+
+
+def _index_words(store: Store, aid: int, lines: list[dict], f: dict) -> None:
+    """Every word read from the image, the details pulled out of it ("patient name Vikram Reddy") and
+    Mirage's description of it go into the search index's text columns, so searching for any word
+    printed on a document, or in its description, finds it. Called inside index_assets' transaction."""
+    rec = store.record(aid) or {}
+    parts = [(((rec.get("derived") or {}).get("ocr") or {}).get("text") or "")]
+    parts += [ln["text"] for ln in lines]
+    for k, v in f.items():
+        if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip():
+            parts.append(f"{k.replace('_', ' ')} {v}")
+    about = caption(store, aid) or {}
+    parts += [about.get("caption") or "", " ".join((about.get("scene") or {}).values()), " ".join(about.get("regions") or [])]
+    text = "\n".join(p for p in parts if p and p.strip())
+    ids = identifiers(text)
+    store.db.execute("UPDATE fts SET ocr=?, ident_ocr=? WHERE rowid=?",
+                     (" ".join(word_tokens(text)), " ".join(ids + [fold_ident(x) for x in ids]), aid))
+    store.db.execute("UPDATE tri SET raw_ocr=? WHERE rowid=?", (text, aid))
+
+
 def index_assets(store: Store, ids: list[int]) -> int:
     """Check each image's text for a document; save its type and people and tag it with the names.
     Returns how many are documents."""
@@ -204,7 +320,8 @@ def index_assets(store: Store, ids: list[int]) -> int:
     for aid in ids:
         lines, src = lines_for(store, aid)
         digest = hashlib.sha1("\n".join(ln["text"] for ln in lines).encode()).hexdigest()
-        f = Q.fields(lines, show_full_numbers=True) if lines else {"document": "Document", "people": []}
+        f = Q.fields(lines, True, tables_for(store, aid), N.cached(store, aid, "full", lines)) if lines \
+            else {"document": "Document", "people": []}
         is_doc = bool(lines) and _looks_like_document(f, lines)
         people = [{"name": p["name"], "role": p.get("role")} for p in f.get("people") or []]
         with store.lock, store.db:
@@ -213,6 +330,8 @@ def index_assets(store: Store, ids: list[int]) -> int:
                              (aid, f["document"] if is_doc else None, json.dumps(people) if is_doc else None,
                               src, digest, VERSION, id_key(f) if is_doc else None))
             store.db.execute("DELETE FROM tags WHERE asset_id=? AND source=?", (aid, SOURCE))
+            if lines:
+                _index_words(store, aid, lines, f if is_doc else {})
             if is_doc:
                 terms = {f["document"].lower(): 1.0}
                 for p in people:
@@ -238,8 +357,9 @@ def index_pending(store: Store) -> int:
     if _has(store, "vlm_labels"):
         texty |= {r[0] for r in store.db.execute(
             "SELECT asset_id FROM vlm_labels WHERE text IS NOT NULL AND text NOT IN ('', '[]')")}
-    texty |= {r[0] for r in store.db.execute(
-        "SELECT asset_id FROM doc_text WHERE text IS NOT NULL AND text NOT IN ('', '[]')")}
+    for table in TABLES.values():
+        texty |= {r[0] for r in store.db.execute(
+            f"SELECT asset_id FROM {table} WHERE text IS NOT NULL AND text NOT IN ('', '[]')")}
     blank = [aid for aid in ids if aid not in texty]
     with store.lock, store.db:
         store.db.executemany("INSERT OR REPLACE INTO doc_info(asset_id, document, people, text_from, text_hash, "
@@ -266,13 +386,14 @@ def for_asset(store: Store, aid: int, show_full_numbers: bool = False) -> dict |
     if not row or not row[0]:
         return None
     lines, src = lines_for(store, aid)
-    f = Q.fields(lines, show_full_numbers)
+    f = Q.fields(lines, show_full_numbers, tables_for(store, aid), N.cached(store, aid, "full", lines))
     keep = ("name", "relation", "date_of_birth", "age", "gender", "address", "pincode", "id_number", "vid",
             "pan_number", "phone")
     return {"document": row[0], "text_from": src,
             "people": [{"name": p["name"], "role": p.get("role"), "address": p.get("address")} for p in f["people"]],
             "fields": [{"label": Q.LABELS[k], "value": f[k]} for k in keep if f.get(k) not in (None, "")],
-            "labels": f.get("labels") or {}, "dates": f.get("dates") or [], "amounts": f.get("amounts") or []}
+            "labels": f.get("labels") or {}, "dates": f.get("dates") or [], "amounts": f.get("amounts") or [],
+            "tables": tables_for(store, aid)}
 
 
 def people_index(store: Store) -> list[dict]:
@@ -375,7 +496,7 @@ def ask_collection(store: Store, question: str, show_full_numbers: bool = False,
         if aid not in rows:
             continue
         lines, _ = lines_for(store, aid)
-        f = Q.fields(lines, show_full_numbers)
+        f = Q.fields(lines, show_full_numbers, tables_for(store, aid), N.cached(store, aid, "full", lines))
         mine = [p for p in f["people"] for c in chosen if _same(_key(p["name"]), c["key"])]
         role = mine[0].get("role") if mine else None
         if not mine and any(aid in c.get("linked", []) for c in chosen):
@@ -432,27 +553,147 @@ SHOWN_ELSEWHERE = {"name", "full name", "address", "dob", "date of birth", "gend
                    "w/o", "c/o", "father's name", "father name"}
 
 
-def _details(f: dict) -> list[dict]:
-    """Everything read from one document as label/value pairs, most useful first."""
-    out = [{"label": Q.LABELS[k], "value": f[k]} for k in DETAIL_ORDER if f.get(k) not in (None, "")]
-    if f.get("people"):
-        out.append({"label": "People named", "value": "; ".join(
-            p["name"] + (f" ({p['role']})" if p.get("role") else "") + (f", {p['address']}" if p.get("address") else "")
-            for p in f["people"])})
-    for k in ("case_title", "court", "from", "to", "subject", "emails", "phones", "websites", "organisations", "places",
-              "us_addresses", "references", "dates", "amounts"):
+RESUME_ORDER = ("headline", "location", "linkedin", "github", "years_experience", "current_role", "current_company",
+                "summary", "experience", "education", "skills", "projects", "certifications", "achievements",
+                "languages", "interests")
+OTHER_ORDER = ("patient", "doctor", "hospital", "mrn", "diagnosis", "admission_date", "discharge_date", "medications",
+               "drawing_title", "drawing_no", "project", "company", "client", "drawn_by", "designed_by", "checked_by",
+               "approved_by", "drawing_date", "scale", "sheet", "revision", "material", "finish", "tolerance",
+               "parts_count", "materials", "notes", "revisions",
+               "case_title", "court", "from", "to", "cc", "sent", "subject", "attachments", "body", "messages")
+GENERAL = ("emails", "phones", "websites", "organisations", "places", "us_addresses", "references", "dates", "amounts")
+ONE_A_LINE = {"medications", "notes", "revisions", "messages", "experience", "education", "projects", "certifications", "achievements"}
+PERSON_KEYS = ("from", "drawn_by", "designed_by", "checked_by", "approved_by")
+_MON = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+
+
+def _relation(v: str) -> tuple[str, str]:
+    return Q.relation_label(v)
+
+
+def _date_keys(s: str) -> set[tuple]:
+    """Every date written in s, as (year, month, day): '4/23/1998', '1998-Apr-23' and '23 April 1998' agree."""
+    keys = set()
+    for m in re.finditer(r"\b((?:19|20)\d\d)[-/.]([A-Za-z]{3}|\d{1,2})[a-z]*[-/.](\d{1,2})(?=\D|\d\d:|$)", s):
+        mo = _MON.get(m[2][:3].lower()) if m[2].isalpha() else int(m[2])
+        keys.add((int(m[1]), mo, int(m[3])))
+    for m in re.finditer(r"\b(\d{1,2})[/.-](\d{1,2})[/.-]((?:19|20)?\d\d)\b", s):
+        y = int(m[3]) + (1900 if len(m[3]) == 2 and int(m[3]) > 40 else 2000 if len(m[3]) == 2 else 0)
+        keys |= {(y, int(m[2]), int(m[1])), (y, int(m[1]), int(m[2]))}  # day first or month first
+    for m in re.finditer(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3})[a-z]*\.?,?\s+((?:19|20)\d\d)\b", s):
+        if m[2][:3].lower() in _MON:
+            keys.add((int(m[3]), _MON[m[2][:3].lower()], int(m[1])))
+    for m in re.finditer(r"\b([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+((?:19|20)\d\d)\b", s):
+        if m[1][:3].lower() in _MON:
+            keys.add((int(m[3]), _MON[m[1][:3].lower()], int(m[2])))
+    return keys
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+SIGN_KEYS = ("drawn_by", "designed_by", "checked_by", "approved_by")
+
+
+def _signers(f: dict) -> dict[str, dict]:
+    """The title block's people, one row each: 'Drawn and approved by: K. Chang' when one person
+    signed twice. Keyed by the first of their parts, where the row goes."""
+    groups: list[tuple[list[str], str]] = []
+    for k in SIGN_KEYS:
         v = f.get(k)
-        if k == "us_addresses" and isinstance(v, list) and f.get("address") in v:
-            v = [x for x in v if x != f["address"]]
-        text = ", ".join(v) if isinstance(v, list) else v
-        if v and all(text != x["value"] for x in out):  # not the same value twice (Phone / Phone numbers)
+        if not v:
+            continue
+        g = next((g for g in groups if _norm(g[1]) == _norm(v) or Q._same_person(g[1], v)), None)
+        if g:
+            g[0].append(k)
+        else:
+            groups.append(([k], v))
+    out = {}
+    for keys, who in groups:
+        verbs = [k.split("_")[0] for k in keys]
+        label = (", ".join(verbs[:-1]) + " and " + verbs[-1] if len(verbs) > 1 else verbs[0]) + " by"
+        out[keys[0]] = {"label": label[:1].upper() + label[1:], "value": who}
+    return out
+
+
+def _details(f: dict) -> list[dict]:
+    """Everything read from one document as label/value pairs, most useful first, each fact once:
+    a name, number or date already shown under its own label is not listed again among the
+    people, reference numbers or dates."""
+    out: list[dict] = []
+    # the e-mail's sender or the drawing's draughtsman is shown under From / Drawn by, not as 'Name' too
+    name_elsewhere = f.get("name") and any(f.get(k) and Q._same_person(f["name"], str(f[k]))
+                                           for k in PERSON_KEYS + ("patient",))
+    for k in DETAIL_ORDER:
+        v = f.get(k)
+        if v in (None, "") or (k == "name" and name_elsewhere):
+            continue
+        label, v = _relation(v) if k == "relation" else (Q.LABELS[k], v)
+        out.append({"label": label, "value": v})
+    signed = _signers(f)
+    for k in RESUME_ORDER + OTHER_ORDER:
+        if k in SIGN_KEYS:
+            if k in signed:
+                out.append(signed[k])
+            continue
+        v = f.get(k)
+        if not v or (k == "messages" and isinstance(v, list) and len(v) < 2):
+            continue  # one message: its From and To are shown already
+        if k == "headline" and any(_norm(v) == _norm(f.get(x) or "") for x in ("current_role",)):
+            continue
+        text = ("\n".join(map(str, v)) if k in ONE_A_LINE else ", ".join(map(str, v))) if isinstance(v, list) else v
+        # the same person may draw, check and approve a sheet: each of those is shown
+        if k in PERSON_KEYS + ("to", "cc", "designed_by") or all(_norm(text) != _norm(x["value"]) for x in out):
             out.append({"label": Q.LABELS[k], "value": text})
     for k, v in (f.get("sections") or {}).items():
         out.append({"label": k[:1].upper() + k[1:], "value": v})
+    # printed labels not already shown: not under the same name ('Drawn by' twice), not the same value
+    shown_labels = {x["label"].lower() for x in out}
+    aliases = {n for field, names in Q.DRAWING_LABELS.items() if f.get(field) for n in names}
     shown = " | ".join(str(x["value"]).lower() for x in out)
-    for k, v in (f.get("labels") or {}).items():  # printed labels not already shown above
-        if k not in SHOWN_ELSEWHERE and str(v).lower().strip(" .,") not in shown:
-            out.append({"label": k[:1].upper() + k[1:], "value": v})
+    shown_dates = set().union(*(_date_keys(str(x["value"])) for x in out)) if out else set()
+    for k, v in (f.get("labels") or {}).items():
+        if k in SHOWN_ELSEWHERE or k.lower() in shown_labels or k.lower() in aliases \
+                or str(v).lower().strip(" .,") in shown or (len(_norm(v)) >= 5 and _norm(v) in _norm(shown)):
+            continue
+        if (f.get("document") in Q.MAIL_TYPES or f.get("sent") or any("sent" in x for x in f.get("labels") or {})) \
+                and re.search(r"date|\bdae\b|\bdat\b|receiv|modi", k, re.I) and _date_keys(str(v)) and _date_keys(str(v)) & shown_dates:
+            continue  # 'Primary date: 4/23/1998 12:59 PM' when Sent says the same day
+        out.append({"label": k[:1].upper() + k[1:], "value": v})
+        shown_labels.add(k.lower())
+        shown += " | " + str(v).lower()
+        shown_dates |= _date_keys(str(v))
+    # the people not named under a label above
+    shown = " | ".join(str(x["value"]) for x in out)
+    others = [p for p in f.get("people") or [] if not any(Q._same_person(p["name"], part)
+              for part in re.split(r"\s*[|;\n]\s*|\s*,\s+(?=[A-Z])", shown) if part)]
+    if others:
+        out.append({"label": "People named",
+                    "value": "; ".join(p["name"] + (f" ({p['role']})" if p.get("role") else "") +
+                                       (f", {p['address']}" if p.get("address") else "") for p in others)})
+    # lists of what any document holds (dates, amounts, reference numbers ...): only what is not shown already
+    plain = _norm(" ".join(str(x["value"]) for x in out))
+    shown_dates = set().union(*(_date_keys(str(x["value"])) for x in out)) if out else set()
+    for k in GENERAL:
+        v = f.get(k)
+        if k == "us_addresses" and isinstance(v, list) and f.get("address") in v:
+            v = [x for x in v if x != f["address"]]
+        if not v:
+            continue
+        items = v if isinstance(v, list) else [v]
+        keep = []
+        for x in items:
+            key = _norm(re.sub(r"^.*?\bno\.\s*", "", str(x)) if k == "references" else x)
+            if k == "dates" and _date_keys(str(x)) and _date_keys(str(x)) & shown_dates:
+                continue
+            if k == "dates" and not _date_keys(str(x)) and key and key in plain:
+                continue
+            if k != "dates" and key and key in plain:
+                continue
+            keep.append(str(x))
+        if keep:
+            out.append({"label": Q.LABELS[k], "value": ", ".join(keep)})
     return out
 
 
@@ -460,7 +701,7 @@ def _scalar(v: Any) -> bool:
     return isinstance(v, (str, int, float, bool)) and not (isinstance(v, str) and len(v) > 300)
 
 
-def _raw(store: Store, aid: int, rec: dict, f: dict, show_full: bool) -> dict[str, Any]:
+def _raw(store: Store, aid: int, rec: dict, f: dict, show_full: bool, reader: str = "full") -> dict[str, Any]:
     """Everything known about one image, unprocessed: the file, its EXIF, what Mirage saw and read
     (each line with Mirage's confidence), and every field picked out of it."""
     raw = rec.get("raw") or {}
@@ -473,9 +714,11 @@ def _raw(store: Store, aid: int, rec: dict, f: dict, show_full: bool) -> dict[st
         out["exif"] = exif
     if raw.get("iptc"):
         out["iptc"] = {k: v for k, v in raw["iptc"].items() if _scalar(v)}
-    row = store.db.execute("SELECT 'Cactus-Compute/mirage + PaddleOCR', NULL, describe, text FROM doc_text "
-                           "WHERE asset_id = ?", (aid,)).fetchone() if _has(store, "doc_text") else None
-    if not row and _has(store, "vlm_labels"):
+    table = TABLES[reader]
+    model = "Cactus-Compute/mirage" if reader == "mirage" else "Cactus-Compute/mirage + PaddleOCR"
+    row = store.db.execute(f"SELECT ?, NULL, describe, text FROM {table} WHERE asset_id = ?",
+                           (model, aid)).fetchone() if _has(store, table) else None
+    if not row and reader == "full" and _has(store, "vlm_labels"):
         row = store.db.execute("SELECT model, caption, describe, text FROM vlm_labels WHERE asset_id = ?",
                                (aid,)).fetchone()
     if row:
@@ -487,7 +730,9 @@ def _raw(store: Store, aid: int, rec: dict, f: dict, show_full: bool) -> dict[st
             "close_read_areas": desc.get("close_read"), "lines_reread_by_paddleocr": desc.get("line_ocr"),
             "text": [{k: t[k] for k in ("text", "score", "read_by", "mirage_text") if t.get(k) is not None}
                      for t in json.loads(row[3] or "[]")]}
-    out["fields"] = {k: v for k, v in f.items() if k != "sentences" and v not in (None, "", [], {})}
+    out["fields"] = {k: v for k, v in f.items() if k not in ("sentences", "tables") and v not in (None, "", [], {})}
+    if tables := tables_for(store, aid, reader):
+        out["tables"] = tables
     return out
 
 
@@ -503,35 +748,76 @@ def _matches(query: str, doc: str, f: dict, text: str, filename: str) -> bool:
 
 
 def list_documents(store: Store, query: str = "", limit: int = 50, offset: int = 0,
-                   show_full_numbers: bool = False) -> dict[str, Any]:
+                   show_full_numbers: bool = False, reader: str = "full") -> dict[str, Any]:
     """Every document in the collection with what was read from it; `query` keeps the ones naming
-    that person, of that type, or containing those words."""
+    that person, of that type, or containing those words. reader="mirage": the images the Mirage-only
+    tab read, with what Mirage alone read from each."""
     index_soon(store)
+    ensure_schema(store)
+    N.soon(store)
     out = []
-    read_here = "OR asset_id IN (SELECT asset_id FROM doc_text)" if _has(store, "doc_text") else ""
-    for aid, doc in store.db.execute("SELECT asset_id, document FROM doc_info WHERE document IS NOT NULL "
-                                     f"{read_here} ORDER BY asset_id DESC").fetchall():
+    if reader == "mirage":
+        rows = [(r[0], None) for r in store.db.execute("SELECT asset_id FROM doc_text_mirage ORDER BY asset_id DESC")]
+    else:
+        read_here = "OR asset_id IN (SELECT asset_id FROM doc_text)" if _has(store, "doc_text") else ""
+        # images only the Mirage-only tab has read are not listed here: this tab shows its own reading,
+        # so the two tabs can be compared (search still finds them)
+        mirage_only = ("AND (asset_id IN (SELECT asset_id FROM doc_text) OR asset_id NOT IN "
+                       "(SELECT asset_id FROM doc_text_mirage))")
+        rows = store.db.execute(f"SELECT asset_id, document FROM doc_info WHERE (document IS NOT NULL {read_here}) "
+                                f"{mirage_only} ORDER BY asset_id DESC").fetchall()
+    for aid, doc in rows:
+        lines, src = lines_for(store, aid, reader)
+        tables = tables_for(store, aid, reader)
+        f = Q.fields(lines, show_full_numbers, tables, N.cached(store, aid, reader, lines))
+        if reader == "mirage":
+            doc = f["document"] if lines and _looks_like_document(f, lines) else None
         doc = doc or "Not recognised"  # loaded in the Documents tab, but too little could be read
-        lines, src = lines_for(store, aid)
-        f = Q.fields(lines, show_full_numbers)
         rec = store.record(aid) or {}
         filename = ((rec.get("raw") or {}).get("file") or {}).get("filename") or ""
         text = "\n".join(ln["text"] if show_full_numbers else Q.mask_text(ln["text"]) for ln in lines)
         if query and not _matches(query, doc, f, text, filename):
             continue
         out.append({"id": aid, "filename": filename, "document": doc, "text_from": src,
-                    "details": _details(f), "text": text, "raw": _raw(store, aid, rec, f, show_full_numbers)})
+                    "details": _details(f), "tables": tables, "text": text,
+                    "raw": _raw(store, aid, rec, f, show_full_numbers, reader)})
     total = len(out)
     return {"query": query, "total": total, "documents": out[offset:offset + limit]}
 
 
-def ask_document(store: Store, aid: int, question: str, show_full_numbers: bool = False) -> dict[str, Any]:
+OVERVIEW_RE = re.compile(
+    r"^\W*(?:please\s+)?(?:(?:give|show|tell|list|get|what\s+are)\s+(?:me\s+)?)?(?:all\s+)?(?:the\s+)?"
+    r"(?:(?:key|main|important|full)\s+)?(?:details|information|info|everything|fields|metadata|data|summary|overview)"
+    r"(?:\s+(?:of|about|in|on|from)\s+(?:this|it|the)(?:\s+\w+)?)?\W*$"
+    r"|summari[sz]e|\ball (?:the )?(?:details|information|info|fields)\b|tell me (?:about|everything)"
+    r"|what(?:'s| is) (?:in|on) (?:this|it)\b|what does (?:this|it) (?:document |card )?(?:say|contain)", re.I)
+
+
+def overview(f: dict) -> dict[str, Any]:
+    """'Give me all details', 'summarize': an e-mail in a sentence or two; anything else, what was read from it."""
+    if f.get("document") in Q.MAIL_TYPES and (f.get("subject") or f.get("body")):
+        parts = [f"From {f['from']}" if f.get("from") else "", f"to {f['to']}" if f.get("to") else "",
+                 f"sent {f['sent']}" if f.get("sent") else ""]
+        head = ", ".join(p for p in parts if p)
+        text = (f"{f['document']}" + (f" {head}." if head else ".") + (f"\nSubject: {f['subject']}" if f.get("subject") else "")
+                + (f"\nIt says: {f['body'][:400]}" if f.get("body") else ""))
+    else:
+        rows = [x for x in _details(f) if x["label"] not in ("Dates", "Amounts", "Places", "Organisations")][:16]
+        if not rows:
+            return {"answer": "Nothing recognisable was read from this image.", "found": []}
+        text = f"{f.get('document', 'Document')}:" + "".join(
+            f"\n  • {x['label']}: " + (str(x['value']).replace("\n", "; ")[:220]) for x in rows)
+    return {"answer": text, "found": [{"field": "overview", "label": "Overview", "value": text}], "asked_for": ["overview"]}
+
+
+def ask_document(store: Store, aid: int, question: str, show_full_numbers: bool = False,
+                 reader: str = "full") -> dict[str, Any]:
     """Answer a question from one document's text ("what are the names", "what is the rent")."""
-    lines, _ = lines_for(store, aid)
+    lines, _ = lines_for(store, aid, reader)
     if not lines:
         return {"answer": "No text was read from this image.", "found": [], "question": question}
-    f = Q.fields(lines, show_full_numbers)
-    out = Q.answer(question, f, lines)
+    f = Q.fields(lines, show_full_numbers, tables_for(store, aid, reader), N.cached(store, aid, reader, lines))
+    out = overview(f) if OVERVIEW_RE.search(question.strip()) else Q.answer(question, f, lines)
     if not show_full_numbers:
         out["answer"] = Q.mask_text(out["answer"])
     return {**out, "question": question, "document": f["document"]}

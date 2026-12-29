@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock, Thread
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
@@ -76,7 +76,7 @@ class IndexRequest(BaseModel):
     vlm_labels: bool = Field(default_factory=lambda: os.getenv("RETRIEVAL_VLM", "1") != "0")
     # "images": object and colour naming (Image search). "documents": the Documents tab reads each image's
     # text and picks out the fields (Aadhaar ...), with no object or colour naming and no grouping.
-    mode: str = Field("images", pattern="^(images|documents)$")
+    mode: str = Field("images", pattern="^(images|documents|mirage)$")  # mirage: documents, read by Mirage alone
 
 
 class SearchRequest(BaseModel):
@@ -124,7 +124,17 @@ def collections():
     for name in _paths():
         s = _store(name)
         out.append({"name": name, "assets": s.count(), "learn": s.setting("learn_summary"),
-                    "sources": s.setting("sources", {}), "job": _job(name, s)})
+                    "sources": s.setting("sources", {}), "job": _job(name, s), "read": _read_by(s)})
+    return out
+
+
+def _read_by(store) -> dict[str, int]:
+    """How many images each Documents tab has read in the collection: full = Mirage + PaddleOCR (the
+    Documents tab), mirage = Mirage alone (the Mirage-only tab)."""
+    out = {}
+    for reader, table in DOCS.TABLES.items():
+        has = store.db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone()
+        out[reader] = store.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] if has else 0
     return out
 
 
@@ -201,7 +211,7 @@ def index(name: str, body: IndexRequest):
             raise HTTPException(400, "This collection has no remembered folder yet: choose a folder to analyse.")
     job = {"collection": name, "status": "queued", "folders": [str(t) for t in targets], "folder": str(targets[0]),
            "ocr_mode": body.ocr_mode, "mode": body.mode, "queued_at": _now(), "progress": None}
-    documents_only = body.mode == "documents"
+    documents_only = body.mode in ("documents", "mirage")
     _jobs[name] = job
 
     def run():
@@ -240,7 +250,8 @@ def index(name: str, body: IndexRequest):
                     if store.count() and not job.get("cancel"):
                         job.update(status="reading", progress=None)
                         read = DOCS.read_documents(store, progress=lambda p: job.update(progress=p),
-                                                   should_stop=lambda: bool(job.get("cancel")))
+                                                   should_stop=lambda: bool(job.get("cancel")),
+                                                   reader="mirage" if body.mode == "mirage" else "full")
                         job["documents"] = {k: v for k, v in read.items() if k != "failed"} | {
                             "failed_count": len(read["failed"])}
                         failed += read["failed"]
@@ -335,6 +346,7 @@ def relearn(name: str):
 def search(name: str, body: SearchRequest):
     store = _store(name)
     E.ensure(store)
+    DOCS.index_soon(store)  # text read by the Documents tab is searchable as soon as it is read
     allowed = E.restrict(store, body.entities)
     out = Searcher(store).search(body.query, body.limit, restrict=allowed, offset=body.offset)
     for r in out["results"]:
@@ -636,7 +648,25 @@ def asset(name: str, aid: int):
     E.ensure(store)
     return {"id": aid, "record": rec, "learned_tags": [{"term": t, "conf": c, "source": s} for t, c, s in tags],
             "cluster": {"id": cl[0], "terms": cl[1]} if cl else None, "entities": E.asset_entities(store, aid),
-            "vlm_labels": labels_for(store, aid), "document": _document(store, aid)}
+            "vlm_labels": labels_for(store, aid), "document": _document(store, aid), "doc_text": _doc_text(store, aid)}
+
+
+def _doc_text(store, aid):
+    """The lines the Documents tab read (with their boxes) and Mirage's description, for the detail view."""
+    try:
+        row = None
+        for table in DOCS.TABLES.values():  # Mirage + PaddleOCR's reading first, else Mirage alone's
+            if store.db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                row = store.db.execute(f"SELECT text FROM {table} WHERE asset_id=?", (aid,)).fetchone()
+                if row:
+                    break
+        if not row:
+            return None
+        lines = [{"text": t.get("text") or "", "bbox": t.get("bbox"), "score": t.get("score") or 0,
+                  "read_by": t.get("read_by") or "mirage"} for t in json.loads(row[0] or "[]") if (t.get("text") or "").strip()]
+        return {"lines": lines, **(DOCS.caption(store, aid) or {})}
+    except Exception:  # the detail view still opens
+        return None
 
 
 def _document(store, aid):
@@ -662,15 +692,18 @@ def ask_collection(name: str, body: AskCollection):
 
 
 @router.get("/collections/{name}/documents")
-def documents(name: str, q: str = "", limit: int = 50, offset: int = 0, show_full_numbers: bool = False):
+def documents(name: str, q: str = "", limit: int = 50, offset: int = 0, show_full_numbers: bool = False,
+              reader: str = Query("full", pattern="^(full|mirage)$")):
     """The collection's documents with everything read from each (name, address, people, dates ...);
-    q keeps those naming a person, of a type, or containing the words."""
-    return DOCS.list_documents(_store(name), q.strip()[:200], min(max(limit, 1), 200), max(offset, 0), show_full_numbers)
+    q keeps those naming a person, of a type, or containing the words. reader=mirage: the Mirage-only tab's."""
+    return DOCS.list_documents(_store(name), q.strip()[:200], min(max(limit, 1), 200), max(offset, 0),
+                               show_full_numbers, reader)
 
 
 class AskOne(BaseModel):
     question: str = Field("", max_length=500)
     show_full_numbers: bool = False
+    reader: str = Field("full", pattern="^(full|mirage)$")
 
 
 @router.post("/collections/{name}/assets/{aid}/ask")
@@ -679,7 +712,7 @@ def ask_one(name: str, aid: int, body: AskOne):
     store = _store(name)
     if store.record(aid) is None:
         raise HTTPException(404, "Asset not found")
-    return DOCS.ask_document(store, aid, body.question.strip(), body.show_full_numbers)
+    return DOCS.ask_document(store, aid, body.question.strip(), body.show_full_numbers, body.reader)
 
 
 @router.get("/collections/{name}/people")

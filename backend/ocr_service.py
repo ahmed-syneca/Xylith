@@ -15,9 +15,12 @@ def _ocr_images(images: list[tuple[int, Any]]) -> tuple[dict[int, str], list[dic
 
     with _OCR_INIT_LOCK:
         if not hasattr(_ocr_images, "engine"):
+            # the same two PaddleOCR models as image search (retrieval/lineocr.py), so only one set is kept
             _ocr_images.engine = PaddleOCR(use_doc_orientation_classify=True,
                                            use_doc_unwarping=False,
                                            use_textline_orientation=False,
+                                           text_detection_model_name="PP-OCRv6_tiny_det",
+                                           text_recognition_model_name="PP-OCRv6_medium_rec",
                                            enable_mkldnn=False)
     texts, regions = {}, []
     for page_number, image in images:

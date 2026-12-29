@@ -5,7 +5,7 @@ import {
 } from 'lucide-react'
 import './search.css'
 import { AnalysePanel, JobCard } from './AnalysePanel.jsx'
-import { AskPanel } from './AskPanel.jsx'
+import { AskPanel, readBy, readerTag } from './AskPanel.jsx'
 import { ACTIVE } from './jobs.js'
 import { Card } from './Card.jsx'
 import { SkyHero } from './SkyHero.jsx'
@@ -91,8 +91,13 @@ export default function RetrievalSearch() {
   const pick = { on: selecting, set: picked, toggle: togglePick }
   const browseKey = `${coll}|${filterIds.join(',')}`
   const browse = browseState?.key === browseKey ? browseState : null
-  const [showAnalyse, setShowAnalyse] = useState(false)
-  const [showAsk, setShowAsk] = useState(false)
+  // one panel at a time, like tabs: 'ask' (Documents), 'mirage' (Documents, Mirage alone) or 'analyse'
+  const [panel, setPanel] = useState(null)
+  const showAnalyse = panel === 'analyse', showAsk = panel === 'ask', showMirage = panel === 'mirage'
+  const togglePanel = p => setPanel(v => (v === p ? null : p))
+  // with a Documents tab open, only the collections that tab read are listed
+  const shownCollections = showAsk ? collections.filter(c => readBy(c, 'full'))
+    : showMirage ? collections.filter(c => readBy(c, 'mirage')) : collections
   const [watching, setWatching] = useState(() => new Set())  // jobs started or seen running in this page
   const current = collections.find(c => c.name === coll)
   const anyActive = collections.some(c => c.job && ACTIVE.has(c.job.status))
@@ -110,7 +115,7 @@ export default function RetrievalSearch() {
   useEffect(() => {
     refreshCollections().then(list => {
       if (!coll && list.length) setColl(list[0].name)
-      if (!list.length) setShowAnalyse(true)
+      if (!list.length) setPanel('analyse')
     }).catch(e => setError(e.message))
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -142,7 +147,7 @@ export default function RetrievalSearch() {
   }
   function dismissJob(name) { setWatching(w => { const n = new Set(w); n.delete(name); return n }) }
   async function analysisStarted(name) {
-    setShowAnalyse(false)
+    setPanel(v => (v === 'analyse' ? null : v))
     setWatching(w => new Set([...w, name]))
     await refreshCollections().catch(e => setError(e.message))
   }
@@ -264,16 +269,22 @@ export default function RetrievalSearch() {
         {hasImages && <button className="quiet" aria-pressed={curating} onClick={() => curating ? closeCurate() : openCurate()}>
           <ClipboardCheck {...ICON} />Curate
         </button>}
-        <button className="quiet" aria-expanded={showAsk} onClick={() => setShowAsk(v => !v)}>
+        <button className="quiet" aria-expanded={showAsk} onClick={() => togglePanel('ask')}>
           <MessageSquareText {...ICON} />Documents
         </button>
-        <button className="quiet" aria-expanded={showAnalyse} onClick={() => setShowAnalyse(v => !v)}>
+        <button className="quiet" aria-expanded={showMirage} onClick={() => togglePanel('mirage')}
+          title="Read documents with Mirage alone (no PaddleOCR), to compare">
+          <MessageSquareText {...ICON} />Documents (Mirage only)
+        </button>
+        <button className="quiet" aria-expanded={showAnalyse} onClick={() => togglePanel('analyse')}>
           <FolderPlus {...ICON} />Analyse a folder
         </button>
       </div>
     </div>
+    {(showAsk || showMirage) && !shownCollections.length && <p className="rs-note">
+      No collection has been read {showMirage ? 'with Mirage alone' : 'with Mirage + PaddleOCR'} yet: load documents below.</p>}
     <section className="rs-collections">
-      {collections.map(c => {
+      {shownCollections.map(c => {
         const running = c.job && ACTIVE.has(c.job.status)
         const folders = Object.keys(c.sources || {})
         const checked = lastChecked(c)
@@ -281,8 +292,10 @@ export default function RetrievalSearch() {
           <button className="rs-coll-main" onClick={() => switchCollection(c.name)} aria-pressed={c.name === coll}>
             <strong>{displayName(c.name)}</strong>
             {running ? <span className="live"><i />{['analysing', 'labelling', 'reading'].includes(c.job.status) && c.job.progress?.todo
-              ? `${displayName(c.job.status)} · ${Math.round((100 * c.job.progress.done) / c.job.progress.todo)}%` : displayName(c.job.status)}</span>
+              ? `${displayName(c.job.status)}${c.job.mode === 'mirage' ? ' (Mirage only)' : c.job.mode === 'documents' ? ' (Mirage + PaddleOCR)' : ''} · ${Math.round((100 * c.job.progress.done) / c.job.progress.todo)}%` : displayName(c.job.status)}</span>
               : <span className="rec">{plural(c.assets, 'image')}{checked ? ` · checked ${shortDate(checked)}` : ''}</span>}
+            {readerTag(c) && <span className={`rs-coll-reader ${c.read?.full && c.read?.mirage ? 'both' : c.read?.mirage ? 'mirage' : 'full'}`}
+              title={`Documents read: ${c.read.full || 0} with Mirage + PaddleOCR, ${c.read.mirage || 0} with Mirage alone`}>{readerTag(c)}</span>}
           </button>
           {folders.length > 0 && !running && <button className="rs-coll-rescan" onClick={() => startRescan(c.name)}
             title={`Analyse new or changed images in:\n${folders.join('\n')}`}><RefreshCw {...ICON} />Check for new images</button>}
@@ -291,9 +304,11 @@ export default function RetrievalSearch() {
     </section>
 
     {showAsk && <AskPanel coll={coll} collections={collections} onOpen={(name, id) => { if (name !== coll) switchCollection(name); setSelected(id) }}
-      onStarted={name => { setWatching(w => new Set([...w, name])); refreshCollections().catch(e => setError(e.message)) }} onClose={() => setShowAsk(false)} />}
+      onStarted={name => { setWatching(w => new Set([...w, name])); refreshCollections().catch(e => setError(e.message)) }} onClose={() => setPanel(null)} />}
+    {showMirage && <AskPanel key="mirage" reader="mirage" coll={coll} collections={collections} onOpen={(name, id) => { if (name !== coll) switchCollection(name); setSelected(id) }}
+      onStarted={name => { setWatching(w => new Set([...w, name])); refreshCollections().catch(e => setError(e.message)) }} onClose={() => setPanel(null)} />}
 
-    {showAnalyse && <AnalysePanel api={get} collections={collections} onStarted={analysisStarted} onClose={() => setShowAnalyse(false)} />}
+    {showAnalyse && <AnalysePanel api={get} collections={collections} onStarted={analysisStarted} onClose={() => setPanel(null)} />}
 
     {jobs.length > 0 && <section className="rs-jobs">
       {jobs.map(j => <JobCard key={j.collection} job={j} onCancel={() => cancelJob(j.collection)} onDismiss={() => dismissJob(j.collection)}
@@ -476,9 +491,18 @@ function Detail({ coll, id, query, palette, onClose, onOpen, onEntity, act, vers
     text: t.text, conf: 100 * t.score, pass: 'Mirage',
     box: [t.bbox[0] * W / 1000, t.bbox[1] * H / 1000, (t.bbox[2] - t.bbox[0]) * W / 1000, (t.bbox[3] - t.bbox[1]) * H / 1000],
   }))
-  const tesseract = (d.ocr?.words || []).length > 0
-  const words = tesseract ? d.ocr.words : mirageWords
-  const wordsText = tesseract ? d.ocr.text : mirageWords.map(w => w.text).join(' ')
+  // ... or, best of all, the lines the Documents tab read (Mirage + PaddleOCR), one per line
+  const dt = data.doc_text
+  const docWords = (dt?.lines || []).filter(t => Array.isArray(t.bbox) && t.bbox.length === 4).map(t => ({
+    text: t.text, conf: 100 * t.score, pass: t.read_by,
+    box: [t.bbox[0] * W / 1000, t.bbox[1] * H / 1000, (t.bbox[2] - t.bbox[0]) * W / 1000, (t.bbox[3] - t.bbox[1]) * H / 1000],
+  }))
+  const docRead = docWords.length > 0
+  const tesseract = !docRead && (d.ocr?.words || []).length > 0
+  const words = docRead ? docWords : tesseract ? d.ocr.words : mirageWords
+  const wordsText = docRead ? docWords.map(w => w.text).join('\n') : tesseract ? d.ocr.text : mirageWords.map(w => w.text).join(' ')
+  const readBy = docRead ? (docWords.some(w => w.pass === 'paddleocr') ? 'Mirage + PaddleOCR' : 'Mirage') : tesseract ? d.ocr.engine : 'Mirage'
+  const caption = vl?.caption || dt?.caption, scene = vl?.scene || dt?.scene, regions = vl?.regions?.length ? vl.regions : dt?.regions
   const listOf = v => typeof v === 'string' ? v : Array.isArray(v) ? v.map(listOf).filter(Boolean).join(', ')
     : v && typeof v === 'object' ? Object.entries(v).map(([k, x]) => `${k.replace(/_/g, ' ')}: ${listOf(x)}`).join(' · ') : v == null ? '' : String(v)
   const hit = w => needles.some(n => norm(w.text).includes(n) && n.length >= 2)
@@ -535,7 +559,7 @@ function Detail({ coll, id, query, palette, onClose, onOpen, onEntity, act, vers
           <div><span>Date</span><b>{d.date} <small>from {d.date_source}</small></b></div>
           {d.date_candidates.length > 1 && <div><span>All dates found</span><b>{d.date_candidates.map(c => `${c.date} (${c.source})`).join(', ')}</b></div>}
           {data.document && <>
-            <div><span>Document</span><b>{data.document.document} <small>text read by {data.document.text_from === 'tesseract' ? 'Tesseract' : 'Mirage'}</small></b></div>
+            <div><span>Document</span><b>{data.document.document} <small>text read by {data.document.text_from === 'tesseract' ? 'Tesseract' : data.document.text_from === 'mirage + paddleocr' ? 'Mirage + PaddleOCR' : 'Mirage'}</small></b></div>
             {data.document.people.length > 0 && <div><span>People named</span><b>{data.document.people.map(p =>
               `${p.name}${p.role ? ` (${p.role})` : ''}${p.address ? `, ${p.address}` : ''}`).join(' · ')}</b></div>}
             {data.document.fields.filter(f => f.label !== 'Name').map(f => <div key={f.label}><span>{f.label}</span><b>{String(f.value)}</b></div>)}
@@ -552,17 +576,17 @@ function Detail({ coll, id, query, palette, onClose, onOpen, onEntity, act, vers
           </b></div>
           <div><span>Colours</span><b className="swatches">{d.colours.foreground.map(c => <span key={c.name}><i style={{ background: palette?.[c.name] || c.name }} />{c.name} {Math.round(c.share * 100)}%</span>)}
             {d.colours.background && <small> background {d.colours.background}</small>}</b></div>
-          {vl?.caption && <div><span>Mirage saw</span><b>{vl.caption}</b></div>}
-          {vl?.scene && Object.keys(vl.scene).length > 0 && <div><span>Scene</span><b>{listOf(vl.scene)}</b></div>}
-          <div><span>Detected</span><b>{dets.length ? dets.map(o => `${o.name}${o.color ? ` (${o.color})` : ''} ${Math.round(o.score * 100)}%`).join(', ') : data.vlm_labels ? 'Nothing detected' : 'Not labelled yet'}</b></div>
+          {caption && <div><span>Mirage saw</span><b>{caption}</b></div>}
+          {scene && Object.keys(scene).length > 0 && <div><span>Scene</span><b>{listOf(scene)}</b></div>}
+          <div><span>Detected</span><b>{dets.length ? dets.map(o => `${o.name}${o.color ? ` (${o.color})` : ''} ${Math.round(o.score * 100)}%`).join(', ') : data.vlm_labels ? 'Nothing detected' : dt ? 'Not looked for: read as a document' : 'Not labelled yet'}</b></div>
           {dets.some(o => o.attributes && Object.keys(o.attributes).length) && <div><span>Details</span><b>{dets.filter(o => o.attributes && Object.keys(o.attributes).length)
             .map(o => <span key={o.i} className="det-attr"><i style={{ background: o.c }} />{o.name}{o.position ? ` (${o.position})` : ''}: {listOf(o.attributes)}</span>)}</b></div>}
-          <div><span>Text in image</span><b>{words.length ? words.map(w => `“${w.text}” ${Math.round(w.conf)}%`).join(', ') : 'None found'} <small>{tesseract ? `read by ${d.ocr.engine}` : vl ? 'read by Mirage' : d.ocr.skipped || ''}</small></b></div>
-          {vl?.regions?.length > 0 && <div><span>Regions</span><b>{listOf(vl.regions)}</b></div>}
+          <div><span>Text in image</span><b>{words.length ? words.map(w => `“${w.text}” ${Math.round(w.conf)}%`).join(', ') : 'None found'} <small>{docRead || tesseract || vl ? `read by ${readBy}` : d.ocr.skipped || ''}</small></b></div>
+          {regions?.length > 0 && <div><span>Regions</span><b>{listOf(regions)}</b></div>}
           {vl?.events?.length > 0 && <div><span>Events</span><b>{listOf(vl.events)}</b></div>}
           {vl?.notes?.length > 0 && <div><span>Mirage's notes</span><b>{vl.notes.join(' · ')}</b></div>}
           {rels.length > 0 && <div><span>Relations</span><b>{rels.map(r => `${byIndex[r.subject].name} ${r.predicate} ${byIndex[r.object].name}`).join(' · ')}</b></div>}
-          <div><span>Seen by AI</span><b>{data.vlm_labels ? [[data.vlm_labels.object || 'no object named', data.vlm_labels.object_conf], [data.vlm_labels.color, data.vlm_labels.color_conf]].filter(([v]) => v).map(([v, c]) => c != null && c < 1 ? `${v} (${Math.round(c * 100)}%)` : v).join(' · ') : 'Not labelled yet'}</b></div>
+          <div><span>Seen by AI</span><b>{data.vlm_labels ? [[data.vlm_labels.object || 'no object named', data.vlm_labels.object_conf], [data.vlm_labels.color, data.vlm_labels.color_conf]].filter(([v]) => v).map(([v, c]) => c != null && c < 1 ? `${v} (${Math.round(c * 100)}%)` : v).join(' · ') : dt ? 'Not looked for: read as a document' : 'Not labelled yet'}</b></div>
           {data.learned_tags.some(t => !t.source.startsWith('vlm') && t.source !== 'doc') && <div><span>Learned tags</span><b>{data.learned_tags.filter(t => !t.source.startsWith('vlm') && t.source !== 'doc').map(t => `${t.term} (${Math.round(t.conf * 100)}%)`).join(', ')}</b></div>}
           <div><span>Group</span><b>{data.cluster ? displayName(groupName(JSON.parse(data.cluster.terms))) : '—'}</b></div>
           <div><span>Vision model</span><b>{data.vlm_labels?.model || '—'} <small>names objects, colours, boxes, relations</small></b></div>
@@ -573,8 +597,8 @@ function Detail({ coll, id, query, palette, onClose, onOpen, onEntity, act, vers
 
         {tab === 'text' && <div className="rs-ocr">
           {words.length === 0 ? <p className="muted">No text was found in this image.</p> : <>
-            <p className="muted">Read by {tesseract ? 'Tesseract' : 'Mirage'}.</p>
-            <p>{wordsText.split(/(\s+)/).map((t, i) => needles.some(n => n.length >= 2 && norm(t).includes(n)) ? <mark key={i}>{t}</mark> : t)}</p></>}
+            <p className="muted">Read by {readBy}.</p>
+            <p style={docRead ? { whiteSpace: 'pre-line' } : undefined}>{wordsText.split(/(\s+)/).map((t, i) => needles.some(n => n.length >= 2 && norm(t).includes(n)) ? <mark key={i}>{t}</mark> : t)}</p></>}
         </div>}
 
         {tab === 'meta' && <pre className="rs-json">{JSON.stringify({ file: raw.file, image: raw.image, exif: raw.exif, iptc: raw.iptc, info: raw.info }, null, 2)}</pre>}

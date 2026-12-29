@@ -5,7 +5,7 @@ import { ICON, R, get, post } from './common.js'
 const MAX_UPLOAD = 200  // files per request to the server
 const RUNNING = new Set(['queued', 'scanning', 'analysing', 'labelling', 'reading', 'learning'])
 const STAGE = { queued: 'Waiting to start', scanning: 'Listing the files', analysing: 'Reading file details',
-  labelling: 'Naming objects and colours', reading: 'Reading each document (Mirage + PaddleOCR)',
+  labelling: 'Naming objects and colours', reading: 'Reading each document',
   learning: 'Finishing up' }
 const QUICK = ['What are the names?', 'Address', 'Date of birth', 'Dates', 'Amounts', 'Card number']
 
@@ -14,8 +14,33 @@ const Lines = ({ text }) => text.split('\n').map((l, i) => <p key={i}>{l}</p>)
 
 // Documents: load a batch of document images, see what was read from each (name, address, people,
 // dates ...), search them, and ask any one of them a question. Answers come from the document's own text.
-export function AskPanel({ coll, collections = [], onOpen, onStarted, onClose }) {
-  const [name, setName] = useState(coll || 'documents')
+// Which tab read a collection's documents: 'Mirage + PaddleOCR', 'Mirage only', both, or '' (none)
+export function readerTag(c) {
+  const full = c?.read?.full || 0, mirage = c?.read?.mirage || 0
+  return full && mirage ? 'Mirage + PaddleOCR · Mirage only' : full ? 'Mirage + PaddleOCR' : mirage ? 'Mirage only' : ''
+}
+
+// Does a collection belong to a tab: its documents were read by that tab's reader ('full' or 'mirage'),
+// or that tab is reading them now
+export function readBy(c, reader) {
+  const mode = reader === 'mirage' ? 'mirage' : 'documents'
+  return (c?.read?.[reader] || 0) > 0 || (c?.job?.mode === mode && RUNNING.has(c.job.status))
+}
+
+// reader 'full': Mirage + PaddleOCR (the Documents tab); 'mirage': Mirage alone (the Mirage-only tab), kept
+// separately so the two can be compared on the same images. Each tab lists only its own collections.
+export function AskPanel({ coll, collections = [], onOpen, onStarted, onClose, reader = 'full' }) {
+  const mirageOnly = reader === 'mirage'
+  const mode = mirageOnly ? 'mirage' : 'documents'
+  const mine = collections.filter(c => readBy(c, reader))
+  const [name, setName] = useState(() => mine.some(c => c.name === coll) ? coll
+    : mine[0]?.name || (mirageOnly ? 'documents-mirage' : 'documents'))
+  // a collection of this tab picked in the list above opens here
+  const [seenColl, setSeenColl] = useState(coll)
+  if (coll !== seenColl) {
+    setSeenColl(coll)
+    if (mine.some(c => c.name === coll)) setName(coll)
+  }
   const [docs, setDocs] = useState(null)
   const [query, setQuery] = useState('')
   const [error, setError] = useState('')
@@ -26,9 +51,9 @@ export function AskPanel({ coll, collections = [], onOpen, onStarted, onClose })
     if (!collections.some(c => c.name === name)) { setDocs(null); return }
     try {
       setError('')
-      setDocs(await get(`/collections/${name}/documents?q=${encodeURIComponent(q)}&limit=200`))
+      setDocs(await get(`/collections/${name}/documents?q=${encodeURIComponent(q)}&limit=200&reader=${reader}`))
     } catch (e) { setError(e.message) }
-  }, [name, collections]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [name, collections, reader]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { load() }, [load])
 
@@ -48,25 +73,33 @@ export function AskPanel({ coll, collections = [], onOpen, onStarted, onClose })
   return <section className="rs-analyse rs-ask">
     <div className="rs-analyse-head">
       <div>
-        <h2>Documents</h2>
-        <p>Load ID cards and legal documents (Aadhaar, PAN, agreements, affidavits …). Mirage reads each one and the
-          details are listed below: name, address, people named, dates, amounts. Search them, then ask any document a question.</p>
+        <h2>{mirageOnly ? 'Documents · Mirage only' : 'Documents'}</h2>
+        {mirageOnly && <p className="rs-note">Read by Mirage alone, without PaddleOCR: faster, but it misses or misreads
+          small print. Kept apart from the Documents tab, so the same images can be compared in both.</p>}
+        <p>Load any document images: ID cards (Aadhaar, PAN …), hospital bills and reports, engineering drawings and test
+          reports, agreements, affidavits. Every piece of text is read and the details are listed below: names, labels and
+          their values, dates, amounts, and tables row by row. Search them, then ask any document a question.</p>
       </div>
       <button className="quiet" onClick={onClose}>Close</button>
     </div>
 
     <label className="rs-ask-coll">
       <span>Collection</span>
-      <input list="rs-ask-colls" value={name} onChange={e => { setName(slug(e.target.value)); setJob(null) }} aria-label="Collection" />
-      <datalist id="rs-ask-colls">{collections.map(c => <option key={c.name} value={c.name} />)}</datalist>
-      <small className="muted">{existing ? `${existing.assets} images` : 'new: created when you load documents'}</small>
+      <input list={`rs-ask-colls-${reader}`} value={name} onChange={e => { setName(slug(e.target.value)); setJob(null) }} aria-label="Collection" />
+      <datalist id={`rs-ask-colls-${reader}`}>{mine  // only the collections this tab read
+        .map(c => <option key={c.name} value={c.name} label={`${c.read?.[reader] || 0} read`} />)}</datalist>
+      <small className="muted">{existing ? `${existing.assets} images · ${existing.read?.[reader] || 0} read here by ${mirageOnly ? 'Mirage alone' : 'Mirage + PaddleOCR'}`
+        : 'new: created when you load documents'}</small>
+      {existing && !(existing.read?.[reader]) && existing.read?.[mirageOnly ? 'full' : 'mirage'] > 0 && <small className="rs-note">
+        This collection was read in the {mirageOnly ? 'Documents tab (Mirage + PaddleOCR)' : 'Mirage-only tab'}, not here yet:
+        press “Read the documents” to read it {mirageOnly ? 'with Mirage alone' : 'with Mirage + PaddleOCR'} too.</small>}
     </label>
 
-    <Loader name={name} existing={!!existing} busy={!!job && RUNNING.has(job.status)}
+    <Loader name={name} mode={mode} existing={!!existing} busy={!!job && RUNNING.has(job.status)}
       onStarted={j => { setJob(j); onStarted?.(name) }} onError={setError} />
 
     {existing && !(job && RUNNING.has(job.status)) && <button type="button" className="quiet rs-ask-readall"
-      onClick={async () => { setError(''); try { setJob(await post(`/collections/${name}/index`, { mode: 'documents' })) }
+      onClick={async () => { setError(''); try { setJob(await post(`/collections/${name}/index`, { mode })) }
         catch (e) { setError(e.message) } }}>
       Read the documents in “{name}”</button>}
     {job && RUNNING.has(job.status) && <p className="rs-ask-progress" aria-live="polite"><i />
@@ -90,7 +123,7 @@ export function AskPanel({ coll, collections = [], onOpen, onStarted, onClose })
       {docs.total === 0 && <p className="rs-note">{docs.query ? 'No document matches. Try part of the name or another word.'
         : 'No documents found in this collection yet. Load some above.'}</p>}
       <div className="rs-ask-docs">
-        {docs.documents.map(d => <DocumentCard key={d.id} coll={name} doc={d}
+        {docs.documents.map(d => <DocumentCard key={d.id} coll={name} doc={d} reader={reader}
           onOpen={() => onOpen?.(name, d.id)} />)}
       </div>
     </>}
@@ -98,7 +131,7 @@ export function AskPanel({ coll, collections = [], onOpen, onStarted, onClose })
   </section>
 }
 
-function Loader({ name, existing, busy, onStarted, onError }) {
+function Loader({ name, mode = 'documents', existing, busy, onStarted, onError }) {
   const [files, setFiles] = useState([])
   const [sending, setSending] = useState('')
   const [done, setDone] = useState(null)
@@ -130,7 +163,7 @@ function Loader({ name, existing, busy, onStarted, onError }) {
       if (saved.length || !existing) {
         setSending('Starting…')
         // documents only: their text and fields, no object or colour naming
-        onStarted(await post(`/collections/${name}/index`, { folder, mode: 'documents' }))
+        onStarted(await post(`/collections/${name}/index`, { folder, mode }))
       }
       setDone({ saved, skipped, rejected }); setFiles([])
     } catch (e) { onError(e.message) } finally { setSending('') }
@@ -154,7 +187,7 @@ function Loader({ name, existing, busy, onStarted, onError }) {
     <div className="rs-ask-loadbar">
       <button className="primary" disabled={!!sending || busy || !files.length || !name} onClick={start}>
         {sending || `Load ${files.length || ''} document${files.length === 1 ? '' : 's'}`}</button>
-      <span className="rs-note">Saved on the server in data/uploads/{name || '…'} · Mirage reads each document in about 5 s</span>
+      <span className="rs-note">Saved on the server in data/uploads/{name || '…'} · {mode === 'mirage' ? 'about 5 s a document (Mirage alone)' : 'about 10 s a card and 20–30 s a full page (Mirage + PaddleOCR)'}</span>
     </div>
     {done && <p className="rs-note" aria-live="polite">{done.saved.length} loaded{done.skipped.length ? `, ${done.skipped.length} already there` : ''}
       {done.rejected.length ? `, ${done.rejected.length} not accepted (${done.rejected.slice(0, 3).map(r => `${r.file}: ${r.reason}`).join('; ')})` : ''}</p>}
@@ -186,7 +219,7 @@ function RawMetadata({ raw, filename }) {
   </details>
 }
 
-function DocumentCard({ coll, doc, onOpen }) {
+function DocumentCard({ coll, doc, onOpen, reader = 'full' }) {
   const [question, setQuestion] = useState('')
   const [answer, setAnswer] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -194,7 +227,7 @@ function DocumentCard({ coll, doc, onOpen }) {
   async function ask(q = question) {
     if (!q.trim()) return
     setQuestion(q); setBusy(true)
-    try { setAnswer(await post(`/collections/${coll}/assets/${doc.id}/ask`, { question: q })) }
+    try { setAnswer(await post(`/collections/${coll}/assets/${doc.id}/ask`, { question: q, reader })) }
     catch (e) { setAnswer({ answer: e.message, found: [] }) } finally { setBusy(false) }
   }
 
@@ -205,12 +238,15 @@ function DocumentCard({ coll, doc, onOpen }) {
     <div className="rs-ask-body">
       <p className="rs-ask-meta"><b>{doc.document}</b> · {doc.filename}</p>
       {doc.details.length ? <dl className="rs-ask-fields">
-        {doc.details.map((x, i) => <div key={i}><dt>{x.label}</dt><dd>{String(x.value)}</dd></div>)}
-      </dl> : <p className="rs-note">Nothing recognisable was read: see the text below</p>}
-      <details className="rs-ask-lines">
-        <summary>All text read ({doc.text.split('\n').length} lines)</summary>
-        <ol>{doc.text.split('\n').map((l, i) => <li key={i}>{l}</li>)}</ol>
-      </details>
+        {doc.details.map((x, i) => <div key={i} className={String(x.value).length > 140 || String(x.value).includes('\n') ? 'wide' : undefined}><dt>{x.label}</dt><dd>{String(x.value)}</dd></div>)}
+      </dl> : <p className="rs-note">Nothing recognisable was read: the raw metadata below has every line</p>}
+      {(doc.tables || []).map((t, k) => <div className="rs-ask-table" key={k}>
+        <p className="rs-ask-table-name">Table {doc.tables.length > 1 ? k + 1 : ''} · {t.rows.length} rows</p>
+        <div className="rs-ask-table-scroll"><table>
+          <thead><tr>{t.columns.map((c, i) => <th key={i}>{c}</th>)}</tr></thead>
+          <tbody>{t.rows.map((r, i) => <tr key={i}>{r.map((c, j) => <td key={j}>{c}</td>)}</tr>)}</tbody>
+        </table></div>
+      </div>)}
       <RawMetadata raw={doc.raw} filename={doc.filename} />
       <form className="rs-ask-q small" onSubmit={e => { e.preventDefault(); ask() }}>
         <label>

@@ -1,1 +1,0 @@
-"""Finance document assistant backend."""

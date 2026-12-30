@@ -1,20 +1,15 @@
 # Syneca
 
-Local-first knowledge tools. One FastAPI backend and one React/Vite frontend serve three features:
+Local-first image search and document reading. One FastAPI backend and one React/Vite frontend:
 
 | Feature | What it does | Frontend | API |
 |---|---|---|---|
-| **Knowledge studio** | Workspaces for batch analysis of images and PDFs: OCR, metadata, vision labels, human review, evaluation, export | `http://localhost:5173/` | `/api/workspaces/…`, `/api/images/…` |
-| **Image search** | Indexes large image archives without losing any data, then searches them by content, text in the image, numbers, colour and date (for example "diwali 2025 red sarees" or "S-235"). Uses no LLMs and no fixed labels. | `http://localhost:5173/#search` | `/api/retrieval/…` |
-| **LedgerLens** | Questions over finance PDFs, answered with page citations | `http://localhost:5173/ledgerlens.html` | `/api/ledgerlens/…` |
+| **Image search** | Indexes large image archives without losing any data, then searches them by content, text in the image, numbers, colour and date (for example "diwali 2025 red sarees" or "S-235"). Uses no LLMs and no fixed labels. | `http://localhost:5173/` | `/api/retrieval/…` |
 
 ## Requirements
 
 - Python 3.12 and Node.js 18+.
 - Tesseract 5, used by image search to read text in images (Ubuntu: `sudo apt install tesseract-ocr`).
-- Optional:
-  - ExifTool, for richer metadata in the studio.
-  - Docker, to run Neo4j for the LedgerLens knowledge graph.
 
 ## Start the backend
 
@@ -31,8 +26,7 @@ cp .env.example .env             # optional settings; the defaults work
 On Windows use `.venv\Scripts\python.exe` in place of `.venv/bin/python`.
 
 - The API runs at `http://127.0.0.1:8000`, with interactive docs at `/docs`.
-- The first start downloads the small models: SigLIP2 for image search, MiniLM, PaddleOCR, and SmolVLM2 for the studio.
-- Only one backend process can use `backend/data` at a time, because the embedded Kuzu and Qdrant stores lock their folders.
+- The first use downloads the small models it needs: Mirage, PaddleOCR, and GLiNER for document labels.
 
 ## Start the frontend
 
@@ -46,12 +40,6 @@ npm run dev
 - If the backend runs on another port, start the frontend with `API_URL=http://127.0.0.1:8010 npm run dev`.
 
 ## End-to-end flows
-
-**Knowledge studio**
-1. Create a workspace.
-2. Upload images or PDFs. Each batch runs metadata extraction, OCR, embeddings and vision labels.
-3. Review and correct the results.
-4. Evaluate, then export.
 
 **Image search**
 1. Open **Image search** and click **+ Analyse a folder**.
@@ -92,26 +80,14 @@ Details are in [backend/retrieval/README.md](backend/retrieval/README.md).
 ```
 Collections under `data/bench/*/index.sqlite` show up automatically in the Image search page.
 
-**LedgerLens**
-1. Upload a finance PDF with selectable text.
-2. Ask a question. The answer cites file and page.
-3. Optional: `docker compose up -d` starts Neo4j for the knowledge graph. Neo4j Browser is at `http://localhost:7474`, login `neo4j` / `ledgerlens-local`.
-4. Optional: set `OPENAI_API_KEY` in `backend/.env` for synthesised answers. Retrieved text is then sent to that provider.
-
 ## Folders
 
 ```text
-backend/main.py            one FastAPI app with all three features
-backend/routers/, services/, *.py   knowledge studio (workspaces, ingestion, OCR, Chroma, Kuzu)
-backend/retrieval/         image search: extract, embed, store, learn, query, API
-backend/app/               LedgerLens (finance PDFs; Qdrant + optional Neo4j)
-backend/data/              runtime data, not in Git: workspaces, indexes, thumbnails, Kaggle data, benchmark sets
-benchmarks/                benchmark set builder and evaluation runner
-docs/export-schema.json    studio export contract
-frontend/src/Root.jsx      top navigation (studio | image search | finance PDFs)
-frontend/src/App.jsx       knowledge studio UI
-frontend/src/search/       image search UI
-frontend/src/app/          LedgerLens UI (separate page: ledgerlens.html)
+backend/main.py                    the FastAPI app
+backend/retrieval/                 image search and documents: extract, read, label, store, learn, query, API
+backend/services/vision_labeler.py Mirage, the small model that names objects and reads text
+backend/data/                      runtime data, not in Git: collections, uploads, benchmark sets
+benchmarks/                        benchmark set builder and evaluation runner
+frontend/src/Root.jsx              top navigation
+frontend/src/search/               image search UI
 ```
-
-`project_two/` is the earlier copy of the studio and image search. Its `backend/data` is now a link to `backend/data`.

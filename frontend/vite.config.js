@@ -6,13 +6,6 @@ export default defineConfig({
     apply: 'serve',
   },
   plugins: [react()],
-  build: {
-    rollupOptions: {
-      // Two pages: the Syneca studio + image search (index.html) and LedgerLens (ledgerlens.html).
-      // Separate pages keep their stylesheets from overriding each other.
-      input: { main: 'index.html', ledgerlens: 'ledgerlens.html' },
-    },
-  },
   server: {
     proxy: {
       '/api': {

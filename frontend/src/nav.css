@@ -1,4 +1,4 @@
-/* Shared top navigation. Light Syneca theme on the image search page, a dark variant on the studio. */
+/* Top navigation, in the light Syneca theme (body[data-page=search]). */
 .top-nav{display:flex;align-items:center;gap:32px;height:56px;padding:0 32px;border-bottom:1px solid var(--nav-line);background:var(--nav-bg);
   font-family:"Plus Jakarta Sans Variable","Plus Jakarta Sans",system-ui,sans-serif;
   --nav-bg:#0b0c10;--nav-line:rgba(237,237,237,.08);--nav-text:#ededed;--nav-muted:#a1a1a6;--nav-hover:#1c1c1f}

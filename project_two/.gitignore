@@ -1,7 +1,0 @@
-backend/data/
-backend/.venv/
-__pycache__/
-*.py[cod]
-.env
-.venv/
-.venv312/

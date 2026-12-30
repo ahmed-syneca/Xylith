@@ -23,18 +23,9 @@ torchvision>=0.17
 # Image search (retrieval/): small CPU image-text model, no LLMs
 open_clip_torch>=2.20,<3.0
 
-# Knowledge studio (routers/, services/)
-chromadb>=0.5,<2.0
-kuzu>=0.8,<1.0
-sentence-transformers>=3.0,<6.0
+# Mirage and other image models (services/vision_labeler.py), document text reading (retrieval/lineocr.py)
 transformers>=4.52,<5.0
-num2words>=0.5.14
 paddlepaddle==3.2.0
 paddleocr>=3.0,<4.0
 # names, hospitals, diagnoses ... in a document's text (retrieval/ner.py); runs locally, optional
 gliner==0.2.31
-pymupdf>=1.24,<2.0
-qdrant-client>=1.9,<2.0
-
-# LedgerLens finance-PDF assistant (app/), optional
-neo4j>=5.20,<7.0
